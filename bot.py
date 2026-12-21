@@ -10,13 +10,14 @@ from aiogram.filters import CommandStart, Command, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.utils.token import TokenValidationError
 from aiogram.types import (
     Message, CallbackQuery, ReplyKeyboardMarkup, KeyboardButton,
     InlineKeyboardMarkup, InlineKeyboardButton, InputMediaPhoto
 )
 
 # ================= НАСТРОЙКАЛАР =================
-TOKEN = os.getenv("BOT_TOKEN")
+TOKEN = os.getenv("BOT_TOKEN", "").strip().strip("\"'")
 if not TOKEN:
     raise RuntimeError("BOT_TOKEN муҳит ўзгарувчиси белгиланмаган.")
 
@@ -27,7 +28,13 @@ DB_PATH = os.getenv("DB_PATH", "avtoon.db")
 DB_NAME = DB_PATH if os.path.isabs(DB_PATH) else os.path.join(BASE_DIR, DB_PATH)
 MAX_PHOTOS = 10
 
-bot = Bot(token=TOKEN)
+try:
+    bot = Bot(token=TOKEN)
+except TokenValidationError as error:
+    raise RuntimeError(
+        "BOT_TOKEN нотўғри. Railway Variables'даги BOT_TOKEN ни "
+        "@BotFather берган амалдаги токенга алмаштиринг."
+    ) from error
 dp = Dispatcher(storage=MemoryStorage())
 
 
@@ -60,9 +67,21 @@ def init_db():
                 location TEXT,
                 photos TEXT,
                 channel_ids TEXT,
-                created_at TEXT
+                created_at TEXT,
+                status TEXT NOT NULL DEFAULT 'published',
+                seller_user_id INTEGER
             )
         """)
+        car_columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(cars)")
+        }
+        if "status" not in car_columns:
+            conn.execute(
+                "ALTER TABLE cars ADD COLUMN status TEXT NOT NULL "
+                "DEFAULT 'published'"
+            )
+        if "seller_user_id" not in car_columns:
+            conn.execute("ALTER TABLE cars ADD COLUMN seller_user_id INTEGER")
         conn.execute("""
             CREATE TABLE IF NOT EXISTS admin_replies (
                 admin_message_id INTEGER PRIMARY KEY,
@@ -104,7 +123,8 @@ def get_car(car_id):
 def get_all_cars(limit=30):
     with db() as conn:
         return conn.execute(
-            "SELECT * FROM cars ORDER BY id DESC LIMIT ?", (limit,)
+            "SELECT * FROM cars WHERE status = 'published' "
+            "ORDER BY id DESC LIMIT ?", (limit,)
         ).fetchall()
 
 
@@ -126,18 +146,19 @@ def format_car(car):
     )
 
 
-def save_car(data, photos):
+def save_car(data, photos, status="published", seller_user_id=None):
     with db() as conn:
         cur = conn.execute("""
             INSERT INTO cars
             (brand, position, paint, color, year, mileage, fuel,
-             price, phone, location, photos, channel_ids, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             price, phone, location, photos, channel_ids, created_at,
+             status, seller_user_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             data["brand"], data["position"], data["paint"], data["color"],
             data["year"], data["mileage"], data["fuel"], data["price"],
             data["phone"], data["location"], json.dumps(photos), "[]",
-            datetime.now().strftime("%Y-%m-%d %H:%M")
+            datetime.now().strftime("%Y-%m-%d %H:%M"), status, seller_user_id
         ))
         return cur.lastrowid
 
@@ -161,6 +182,13 @@ def save_channel_ids(car_id, ids):
         conn.execute(
             "UPDATE cars SET channel_ids = ? WHERE id = ?",
             (json.dumps(ids), car_id)
+        )
+
+
+def update_car_status(car_id, status):
+    with db() as conn:
+        conn.execute(
+            "UPDATE cars SET status = ? WHERE id = ?", (status, car_id)
         )
 
 
@@ -209,6 +237,34 @@ def delete_buyer_conversation(user_id):
         )
 
 
+async def publish_car_to_channel(car):
+    photos = json.loads(car["photos"] or "[]")
+    caption = format_car(car)
+    if len(photos) == 1:
+        sent = await bot.send_photo(CHANNEL_ID, photos[0], caption=caption)
+        channel_ids = [sent.message_id]
+    elif photos:
+        media = [
+            InputMediaPhoto(
+                media=photo, caption=caption if index == 0 else None
+            )
+            for index, photo in enumerate(photos)
+        ]
+        sent_group = await bot.send_media_group(CHANNEL_ID, media)
+        channel_ids = [item.message_id for item in sent_group]
+    else:
+        sent = await bot.send_message(CHANNEL_ID, caption)
+        channel_ids = [sent.message_id]
+
+    button_message = await bot.send_message(
+        CHANNEL_ID,
+        f"🚘 {car['brand']} — эълон №{car['id']}",
+        reply_markup=contact_keyboard(car["id"])
+    )
+    channel_ids.append(button_message.message_id)
+    save_channel_ids(car["id"], channel_ids)
+
+
 # ================= ҲОЛАТЛАР =================
 class CarForm(StatesGroup):
     brand = State()
@@ -241,7 +297,8 @@ def main_menu(is_admin=False):
     rows = [
         [KeyboardButton(text="🔍 Машина қидириш")],
         [KeyboardButton(text="📢 Барча эълонлар")],
-        [KeyboardButton(text="📞 Администраторга ёзиш")]
+        [KeyboardButton(text="📞 Администраторга ёзиш")],
+        [KeyboardButton(text="🚘 Машина сотиш")]
     ]
     if is_admin:
         rows.append([KeyboardButton(text="⚙️ Администратор панели")])
@@ -263,6 +320,21 @@ def contact_keyboard(car_id):
             text="✉️ Шу машина бўйича администраторга ёзиш",
             callback_data=f"contact:{car_id}"
         )]
+    ])
+
+
+def seller_review_keyboard(car_id):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(
+                text="✅ Тасдиқлаш",
+                callback_data=f"seller:approve:{car_id}"
+            ),
+            InlineKeyboardButton(
+                text="❌ Рад этиш",
+                callback_data=f"seller:reject:{car_id}"
+            )
+        ]
     ])
 
 
@@ -310,9 +382,21 @@ async def admin_add_callback(callback: CallbackQuery, state: FSMContext):
         await callback.answer("Рухсат йўқ.", show_alert=True)
         return
     await state.clear()
+    await state.update_data(seller_submission=False)
     await state.set_state(CarForm.brand)
     await callback.message.answer("🚘 Машина моделини киритинг:")
     await callback.answer()
+
+
+@dp.message(F.text == "🚘 Машина сотиш")
+async def start_seller_listing(message: Message, state: FSMContext):
+    await state.clear()
+    await state.update_data(seller_submission=True)
+    await state.set_state(CarForm.brand)
+    await message.answer(
+        "🚘 Машина эълонини жойлаш учун моделини киритинг.\n"
+        "Эълон каналга чиқишидан олдин администратор тасдиқлайди."
+    )
 
 
 @dp.message(CarForm.brand)
@@ -415,45 +499,53 @@ async def finish_photos(message: Message, state: FSMContext):
         await message.answer("❗ Аввал камида битта расм юборинг.")
         return
 
-    car_id = save_car(data, photos)
+    seller_submission = data.get("seller_submission", False)
+    seller_user_id = message.from_user.id if seller_submission else None
+    car_id = save_car(
+        data,
+        photos,
+        status="pending" if seller_submission else "published",
+        seller_user_id=seller_user_id
+    )
     car = get_car(car_id)
-    caption = format_car(car)
 
     try:
-        if len(photos) == 1:
-            sent = await bot.send_photo(
-                CHANNEL_ID, photos[0], caption=caption
-            )
-            channel_ids = [sent.message_id]
-        else:
-            media = [
-                InputMediaPhoto(
-                    media=photo,
-                    caption=caption if index == 0 else None
+        if seller_submission:
+            if len(photos) == 1:
+                await bot.send_photo(
+                    ADMIN_ID, photos[0], caption=format_car(car)
                 )
-                for index, photo in enumerate(photos)
-            ]
-            sent_group = await bot.send_media_group(CHANNEL_ID, media)
-            channel_ids = [item.message_id for item in sent_group]
-
-        # Медиа гуруҳга тугма қўшиб бўлмайди, шунинг учун алоҳида хабар.
-        button_message = await bot.send_message(
-            CHANNEL_ID,
-            f"🚘 {data['brand']} — эълон №{car_id}",
-            reply_markup=contact_keyboard(car_id)
-        )
-        channel_ids.append(button_message.message_id)
-        save_channel_ids(car_id, channel_ids)
-
-        await message.answer(
-            f"✅ Эълон каналга жойланди!\nЭълон рақами: {car_id}",
-            reply_markup=main_menu(True)
-        )
+            else:
+                media = [
+                    InputMediaPhoto(
+                        media=photo,
+                        caption=format_car(car) if index == 0 else None
+                    )
+                    for index, photo in enumerate(photos)
+                ]
+                await bot.send_media_group(ADMIN_ID, media)
+            await bot.send_message(
+                ADMIN_ID,
+                f"📥 Янги сотув эълонини тасдиқланг ёки рад этинг "
+                f"(№{car_id}).",
+                reply_markup=seller_review_keyboard(car_id)
+            )
+            await message.answer(
+                f"✅ Эълонингиз администраторга юборилди. "
+                f"Тасдиқлангач каналга чиқади. Рақами: {car_id}",
+                reply_markup=main_menu(message.from_user.id == ADMIN_ID)
+            )
+        else:
+            await publish_car_to_channel(car)
+            await message.answer(
+                f"✅ Эълон каналга жойланди!\nЭълон рақами: {car_id}",
+                reply_markup=main_menu(message.from_user.id == ADMIN_ID)
+            )
     except Exception as error:
         await message.answer(
-            f"❌ Каналга жойлашда хатолик:\n{error}\n\n"
-            "Бот канал администратори эканини ва пост юбориш ҳуқуқи "
-            "борлигини текширинг."
+            f"❌ Эълонни юборишда хатолик:\n{error}\n\n"
+            "Бот администраторда /start босилганини ва каналга пост "
+            "жойлаш ҳуқуқи борлигини текширинг."
         )
     await state.clear()
 
@@ -525,8 +617,10 @@ async def forward_buyer_message(message: Message, user, car_id=None, car=None):
             f"🆔 Telegram ID: {user.id}\n"
             + (f"🚘 Эълон: №{car_id} — {car['brand']}\n" if car else "")
             + f"📨 Харидор хабари ID: {copied.message_id}\n"
-            "👇 Харидорга жавоб бериш учун УШБУ маълумот хабарига Reply қилинг."
+            "👇 Харидорга жавоб бериш учун ушбу хабарга ёки "
+            "ундан юқоридаги кўчирилган хабарга Reply қилинг."
         )
+        save_admin_reply_link(copied.message_id, user.id)
         save_admin_reply_link(header.message_id, user.id)
         save_buyer_conversation(user.id)
         await message.answer(
@@ -549,6 +643,10 @@ async def forward_buyer_message(message: Message, user, car_id=None, car=None):
 async def admin_reply_to_buyer(message: Message):
     user_id = get_admin_reply_user(message.reply_to_message.message_id)
     if not user_id:
+        await message.answer(
+            "❗ Харидорга жавоб бериш учун унинг ботга юборган хабарига "
+            "ёки мурожаат маълумоти хабарига Reply қилинг."
+        )
         return
 
     try:
@@ -585,6 +683,7 @@ async def search_start(message: Message, state: FSMContext):
         "🔍 Машина қидириш",
         "📢 Барча эълонлар",
         "📞 Администраторга ёзиш",
+        "🚘 Машина сотиш",
         "⚙️ Администратор панели",
     }),
 )
@@ -593,8 +692,10 @@ async def search_cars(message: Message, state: FSMContext):
     with db() as conn:
         rows = conn.execute("""
             SELECT * FROM cars
-            WHERE brand LIKE ? OR year LIKE ? OR location LIKE ?
+                WHERE status = 'published'
+                  AND (brand LIKE ? OR year LIKE ? OR location LIKE ?
                OR price LIKE ? OR color LIKE ?
+                  )
             ORDER BY id DESC LIMIT 15
         """, tuple([f"%{query}%"] * 5)).fetchall()
 
@@ -634,6 +735,81 @@ async def search_cars(message: Message, state: FSMContext):
 async def show_channel(message: Message, state: FSMContext):
     await state.clear()
     await message.answer("📢 Барча эълонлар: https://t.me/UZ_GM_onlayn")
+
+
+@dp.callback_query(F.data.startswith("seller:approve:"))
+async def approve_seller_listing(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Рухсат йўқ.", show_alert=True)
+        return
+    try:
+        car_id = int(callback.data.rsplit(":", 1)[1])
+    except (ValueError, IndexError):
+        await callback.answer("Эълон рақами нотўғри.", show_alert=True)
+        return
+
+    car = get_car(car_id)
+    if not car or car["status"] != "pending":
+        await callback.answer("Бу эълон кўриб чиқилган ёки топилмади.", show_alert=True)
+        return
+
+    try:
+        await publish_car_to_channel(car)
+    except Exception as error:
+        await callback.message.answer(
+            f"❌ Эълон №{car_id} каналга чиқмади: {error}\n"
+            "Ботнинг канал администратори эканини текширинг."
+        )
+        await callback.answer("Каналга жойлашда хатолик.", show_alert=True)
+        return
+
+    update_car_status(car_id, "published")
+    await callback.message.edit_reply_markup(reply_markup=None)
+    if car["seller_user_id"]:
+        try:
+            await bot.send_message(
+                car["seller_user_id"],
+                f"✅ Эълонингиз тасдиқланди ва каналга жойланди. "
+                f"Эълон рақами: {car_id}"
+            )
+        except Exception as error:
+            await callback.message.answer(
+                f"Эълон каналга чиқди, аммо сотувчига хабар етказилмади: "
+                f"{error}"
+            )
+    await callback.answer("Эълон тасдиқланди.")
+
+
+@dp.callback_query(F.data.startswith("seller:reject:"))
+async def reject_seller_listing(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Рухсат йўқ.", show_alert=True)
+        return
+    try:
+        car_id = int(callback.data.rsplit(":", 1)[1])
+    except (ValueError, IndexError):
+        await callback.answer("Эълон рақами нотўғри.", show_alert=True)
+        return
+
+    car = get_car(car_id)
+    if not car or car["status"] != "pending":
+        await callback.answer("Бу эълон кўриб чиқилган ёки топилмади.", show_alert=True)
+        return
+
+    update_car_status(car_id, "rejected")
+    await callback.message.edit_reply_markup(reply_markup=None)
+    if car["seller_user_id"]:
+        try:
+            await bot.send_message(
+                car["seller_user_id"],
+                f"❌ Эълонингиз администратор томонидан рад этилди "
+                f"(№{car_id})."
+            )
+        except Exception as error:
+            await callback.message.answer(
+                f"Эълон рад этилди, аммо сотувчига хабар етказилмади: {error}"
+            )
+    await callback.answer("Эълон рад этилди.")
 
 
 # ================= АДМИН: ЭЪЛОНЛАР РЎЙХАТИ =================
@@ -813,10 +989,13 @@ async def admin_stats(callback: CallbackQuery):
         await callback.answer("Рухсат йўқ.", show_alert=True)
         return
     with db() as conn:
-        total = conn.execute("SELECT COUNT(*) FROM cars").fetchone()[0]
+        total = conn.execute(
+            "SELECT COUNT(*) FROM cars WHERE status = 'published'"
+        ).fetchone()[0]
         today = datetime.now().strftime("%Y-%m-%d")
         today_count = conn.execute(
-            "SELECT COUNT(*) FROM cars WHERE created_at LIKE ?",
+            "SELECT COUNT(*) FROM cars "
+            "WHERE status = 'published' AND created_at LIKE ?",
             (today + "%",)
         ).fetchone()[0]
 
