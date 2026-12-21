@@ -870,39 +870,7 @@ async def admin_add_callback(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
 
 
-@dp.message(F.text == "🚘 Машина сотиш")
-async def start_seller_listing(message: Message, state: FSMContext):
-    channels = get_channels()
-    if not channels:
-        await message.answer(
-            "Ҳозирча эълон қабул қилинадиган каналлар белгиланмаган. "
-            "Администраторга мурожаат қилинг."
-        )
-        return
-    await state.clear()
-    await state.update_data(seller_submission=True)
-    await state.set_state(SellerSubscription.channels)
-    await message.answer(
-        "🚘 Машина эълонини юборишдан олдин қуйидаги каналларга обуна бўлинг. "
-        "Сўнг «Барчасига обуна бўлдим» тугмасини босинг:",
-        reply_markup=subscription_keyboard(channels)
-    )
-
-
-@dp.callback_query(F.data == "seller:check_subscriptions")
-async def check_seller_subscriptions(
-    callback: CallbackQuery, state: FSMContext
-):
-    await callback.answer("Обуна текшириляпти...")
-    user_id = callback.from_user.id
-    channels = get_channels()
-    if not channels:
-        await callback.message.answer(
-            "Каналлар рўйхати бўш. Администраторга мурожаат қилинг."
-        )
-        await state.clear()
-        return
-
+async def find_unsubscribed_channels(channels, user_id):
     retry_channels = []
     not_joined = []
     check_errors = []
@@ -923,6 +891,70 @@ async def check_seller_subscriptions(
         if not is_member:
             retry_channels.append(channel)
             not_joined.append(channel["title"])
+    return retry_channels, not_joined, check_errors
+
+
+@dp.message(F.text == "🚘 Машина сотиш")
+async def start_seller_listing(message: Message, state: FSMContext):
+    channels = get_channels()
+    if not channels:
+        await message.answer(
+            "Ҳозирча эълон қабул қилинадиган каналлар белгиланмаган. "
+            "Администраторга мурожаат қилинг."
+        )
+        return
+
+    retry_channels, not_joined, check_errors = (
+        await find_unsubscribed_channels(channels, message.from_user.id)
+    )
+    await state.clear()
+    await state.update_data(seller_submission=True)
+    if not retry_channels:
+        await state.set_state(CarForm.brand)
+        await message.answer(
+            "✅ Барча каналларга обуна эканингиз тасдиқланди.\n"
+            "🚘 Машина моделини киритинг:"
+        )
+        return
+
+    await state.set_state(SellerSubscription.channels)
+    details = []
+    if not_joined:
+        details.append(
+            "Ҳали обуна бўлмаган каналлар: " + ", ".join(not_joined)
+        )
+    if check_errors:
+        details.append(
+            "Айрим каналларда обунани текшириб бўлмади:\n"
+            + "\n".join(
+                f"• {title}: {error}" for title, error in check_errors
+            )
+        )
+    await message.answer(
+        "🚘 Машина эълонини юборишдан олдин қуйидаги каналларга обуна бўлинг."
+        + ("\n❌ " + "\n".join(details) if details else "")
+        + "\nСўнг «Барчасига обуна бўлдим» тугмасини босинг:",
+        reply_markup=subscription_keyboard(retry_channels)
+    )
+
+
+@dp.callback_query(F.data == "seller:check_subscriptions")
+async def check_seller_subscriptions(
+    callback: CallbackQuery, state: FSMContext
+):
+    await callback.answer("Обуна текшириляпти...")
+    user_id = callback.from_user.id
+    channels = get_channels()
+    if not channels:
+        await callback.message.answer(
+            "Каналлар рўйхати бўш. Администраторга мурожаат қилинг."
+        )
+        await state.clear()
+        return
+
+    retry_channels, not_joined, check_errors = (
+        await find_unsubscribed_channels(channels, user_id)
+    )
 
     if retry_channels:
         details = []
