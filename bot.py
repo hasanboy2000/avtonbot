@@ -873,6 +873,7 @@ class AdminChat(StatesGroup):
 class ChannelForm(StatesGroup):
     identifier = State()
     invite_link = State()
+    private_post = State()
     confirm = State()
 
 
@@ -1209,11 +1210,11 @@ async def cancel_by_text(message: Message, state: FSMContext):
 
 
 @dp.message(F.text == "↩️ Орқага қайтиш", F.from_user.id.in_(ADMIN_IDS))
-async def admin_back_to_user_menu(message: Message, state: FSMContext):
+async def admin_back_to_admin_menu(message: Message, state: FSMContext):
     await state.clear()
     await message.answer(
-        "↩️ Асосий менюга қайтдингиз.",
-        reply_markup=main_menu(include_admin_entry=True)
+        "↩️ Администратор менюсига қайтдингиз.",
+        reply_markup=main_menu(is_admin=True)
     )
 
 
@@ -1474,12 +1475,31 @@ async def admin_add_channel(callback: CallbackQuery, state: FSMContext):
     await state.set_state(ChannelForm.identifier)
     await callback.message.answer(
         "Обуначилар сонига чеклов йўқ.\n"
-        "Очиқ канал ҳаволасини юборинг (https://t.me/kanal).\n"
-        "ID, @username ва ёпиқ канал ҳаволалари қабул қилинмайди. "
+        "Очиқ канал ҳаволасини (https://t.me/kanal) ёки ёпиқ канал "
+        "таклиф ҳаволасини (https://t.me/+...) юборинг.\n"
+        "ID ва @username қабул қилинмайди. Ёпиқ канал учун ботни "
+        "администратор қилинг ва каналдан бирор постни ботга forward "
+        "қилинг. "
         "Бот канал администратори бўлиб, пост ёзиш ҳуқуқига эга бўлиши шарт.",
         reply_markup=admin_back_keyboard()
     )
     await callback.answer()
+
+
+def parse_private_channel_invite_link(value):
+    url = value if "://" in value else f"https://{value}"
+    parsed = urlparse(url)
+    if parsed.netloc.lower() not in {
+        "t.me", "www.t.me", "telegram.me", "www.telegram.me"
+    }:
+        return None
+    parts = [part for part in parsed.path.split("/") if part]
+    if parts and (
+        parts[0].startswith("+")
+        or (parts[0] == "joinchat" and len(parts) > 1)
+    ):
+        return url
+    return None
 
 
 def parse_channel_identifier(value):
@@ -1548,9 +1568,64 @@ async def show_channel_preview(message: Message, state: FSMContext, data):
     )
 
 
+async def prepare_channel_preview(
+    message: Message, state: FSMContext, chat, invite_link, identifier
+):
+    chat_type = getattr(chat.type, "value", chat.type)
+    if chat_type != "channel":
+        await message.answer(
+            "❌ Бу ҳавола очиқ Telegram каналига тегишли эмас."
+        )
+        return
+
+    bot_user = await bot.get_me()
+    membership = await bot.get_chat_member(chat.id, bot_user.id)
+    can_post = getattr(membership, "can_post_messages", True)
+    if membership.status not in ("administrator", "creator") or not can_post:
+        await message.answer(
+            "❌ Бот бу каналга пост жойлай олмайди. "
+            "Уни каналга администратор қилиб қўшинг ва пост ёзиш "
+            "ҳуқуқини беринг."
+        )
+        return
+
+    title = chat.title or identifier
+    channel_id = str(chat.id)
+    if (
+        CHANNEL_ID.startswith("@")
+        and chat.username
+        and chat.username.casefold() == CHANNEL_ID[1:].casefold()
+    ):
+        channel_id = CHANNEL_ID
+
+    await state.update_data(
+        pending_channel_id=channel_id,
+        pending_channel_title=title,
+        pending_channel_description=getattr(chat, "description", None),
+        pending_channel_photo_id=(
+            chat.photo.big_file_id if chat.photo else None
+        ),
+        pending_channel_invite_link=invite_link
+    )
+    await show_channel_preview(message, state, await state.get_data())
+
+
 @dp.message(ChannelForm.identifier, F.from_user.id.in_(ADMIN_IDS), F.text)
 async def save_channel(message: Message, state: FSMContext):
     identifier = message.text.strip()
+    private_invite_link = parse_private_channel_invite_link(identifier)
+    if private_invite_link:
+        await state.update_data(
+            pending_channel_invite_link=private_invite_link
+        )
+        await state.set_state(ChannelForm.private_post)
+        await message.answer(
+            "✅ Ёпиқ канал ҳаволаси қабул қилинди.\n"
+            "Энди ёпиқ каналдан бирор постни шу ботга forward қилинг. "
+            "Бот ўша каналга администратор қилиб қўшилган бўлиши шарт."
+        )
+        return
+
     chat_id, parse_error = parse_channel_identifier(identifier)
     if parse_error:
         await message.answer(f"❗ {parse_error}")
@@ -1558,50 +1633,53 @@ async def save_channel(message: Message, state: FSMContext):
 
     try:
         chat = await bot.get_chat(chat_id)
-        chat_type = getattr(chat.type, "value", chat.type)
-        if chat_type != "channel":
-            await message.answer(
-                "❌ Бу ҳавола очиқ Telegram каналига тегишли эмас."
-            )
-            return
-        bot_user = await bot.get_me()
-        membership = await bot.get_chat_member(chat.id, bot_user.id)
-        can_post = getattr(membership, "can_post_messages", True)
-        if membership.status not in ("administrator", "creator") or not can_post:
-            await message.answer(
-                "❌ Бот бу каналга пост жойлай олмайди. "
-                "Уни каналга администратор қилиб қўшинг ва пост ёзиш "
-                "ҳуқуқини беринг."
-            )
-            return
-        title = chat.title or identifier
-        channel_id = str(chat.id)
-        if (
-            CHANNEL_ID.startswith("@")
-            and chat.username
-            and chat.username.casefold() == CHANNEL_ID[1:].casefold()
-        ):
-            channel_id = CHANNEL_ID
-
         public_link = (
             f"https://t.me/{chat.username}" if chat.username else None
         )
-        await state.update_data(
-            pending_channel_id=channel_id,
-            pending_channel_title=title,
-            pending_channel_description=getattr(chat, "description", None),
-            pending_channel_photo_id=(
-                chat.photo.big_file_id if chat.photo else None
-            ),
-            pending_channel_invite_link=(
-                public_link or getattr(chat, "invite_link", None)
-            )
+        await prepare_channel_preview(
+            message,
+            state,
+            chat,
+            public_link or getattr(chat, "invite_link", None),
+            identifier
         )
-        await show_channel_preview(message, state, await state.get_data())
     except Exception as error:
         await message.answer(
             f"❌ Канални қўшиб бўлмади: {error}\n"
-            "Канал ID'сини текширинг ва ботни каналга администратор қилинг."
+            "Ҳаволани текширинг ва ботни каналга администратор қилинг."
+        )
+
+
+@dp.message(ChannelForm.private_post, F.from_user.id.in_(ADMIN_IDS))
+async def save_private_channel_post(message: Message, state: FSMContext):
+    origin = message.forward_origin
+    origin_type = getattr(origin, "type", None)
+    origin_type = getattr(origin_type, "value", origin_type)
+    chat = getattr(origin, "chat", None)
+    if origin_type != "channel" or not chat:
+        await message.answer(
+            "❗ Ёпиқ каналдан бирор постни forward қилинг. "
+            "Матн ёки invite ҳаволасининг ўзи етарли эмас."
+        )
+        return
+
+    data = await state.get_data()
+    invite_link = data.get("pending_channel_invite_link")
+    if not invite_link:
+        await state.clear()
+        await message.answer(
+            "❌ Таклиф ҳаволаси топилмади. Канал қўшишни қайта бошланг."
+        )
+        return
+
+    try:
+        await prepare_channel_preview(
+            message, state, chat, invite_link, chat.title or "Ёпиқ канал"
+        )
+    except Exception as error:
+        await message.answer(
+            f"❌ Канални текшириб бўлмади: {error}\n"
+            "Бот каналга администратор қилиб қўшилганини текширинг."
         )
 
 
