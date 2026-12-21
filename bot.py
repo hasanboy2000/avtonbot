@@ -27,10 +27,10 @@ CHANNEL_ID = "@UZ_GM_onlayn"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.getenv("DB_PATH", "avtoon.db")
 DB_NAME = DB_PATH if os.path.isabs(DB_PATH) else os.path.join(BASE_DIR, DB_PATH)
+os.makedirs(os.path.dirname(DB_NAME), exist_ok=True)
 MAX_PHOTOS = 4
+PROMOTION_INTERVAL_DAYS = 10
 DEFAULT_APP_SETTINGS = {
-    "subscriber_channel": CHANNEL_ID,
-    "paid_subscriber_threshold": "1000",
     "telegram_page_url": "https://t.me/moshina_bozorim",
     "instagram_page_url": "https://instagram.com/moshinabozorim",
     "price_telegram_1": "100000",
@@ -334,6 +334,14 @@ def get_seller_cars(user_id, limit=20):
         ).fetchall()
 
 
+def has_previous_seller_ad(user_id):
+    with db() as conn:
+        return conn.execute(
+            "SELECT 1 FROM cars WHERE seller_user_id = ? LIMIT 1",
+            (user_id,)
+        ).fetchone() is not None
+
+
 def format_car(car):
     return (
         f"🚘 Модель: {car['brand']}\n"
@@ -619,6 +627,8 @@ def save_buyer_conversation(user_id):
 
 
 def has_buyer_conversation(user_id):
+    if user_id == ADMIN_ID:
+        return False
     with db() as conn:
         return conn.execute(
             "SELECT 1 FROM buyer_conversations WHERE user_id = ?",
@@ -629,17 +639,18 @@ def has_buyer_conversation(user_id):
 def get_buyer_conversations(limit=30):
     with db() as conn:
         return conn.execute(
-            "SELECT user_id FROM buyer_conversations "
+            "SELECT user_id FROM buyer_conversations WHERE user_id != ? "
             "ORDER BY last_message_at DESC, rowid DESC LIMIT ?",
-            (limit,)
+            (ADMIN_ID, limit)
         ).fetchall()
 
 
 def get_latest_buyer_conversation():
     with db() as conn:
         return conn.execute(
-            "SELECT user_id FROM buyer_conversations "
-            "ORDER BY last_message_at DESC, rowid DESC LIMIT 1"
+            "SELECT user_id FROM buyer_conversations WHERE user_id != ? "
+            "ORDER BY last_message_at DESC, rowid DESC LIMIT 1",
+            (ADMIN_ID,)
         ).fetchone()
 
 
@@ -788,6 +799,7 @@ async def delete_car_posts_from_channels(car_id):
 
 # ================= ҲОЛАТЛАР =================
 class CarForm(StatesGroup):
+    photo = State()
     brand = State()
     position = State()
     paint = State()
@@ -798,7 +810,6 @@ class CarForm(StatesGroup):
     price = State()
     phone = State()
     location = State()
-    photo = State()
 
 
 class ContactForm(StatesGroup):
@@ -845,21 +856,23 @@ class AdminSettings(StatesGroup):
 
 # ================= КЛАВИАТУРАЛАР =================
 def main_menu(is_admin=False):
-    rows = [
-        [KeyboardButton(text="🔍 Машина қидириш")],
-        [KeyboardButton(text="📢 Барча эълонлар")],
-        [KeyboardButton(text="📞 Администраторга ёзиш")],
-        [KeyboardButton(text="🚘 Машина сотиш")],
-        [KeyboardButton(text="📋 Менинг эълонларим")]
-    ]
     if is_admin:
-        rows.append([KeyboardButton(text="⚙️ Администратор панели")])
+        rows = [[KeyboardButton(text="⚙️ Администратор панели")]]
+    else:
+        rows = [
+            [KeyboardButton(text="🔍 Машина қидириш")],
+            [KeyboardButton(text="📢 Барча эълонлар")],
+            [KeyboardButton(text="📞 Администраторга ёзиш")],
+            [KeyboardButton(text="🚘 Машина сотиш")],
+            [KeyboardButton(text="📋 Менинг эълонларим")]
+        ]
     return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
 
 
 def admin_menu():
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📥 Янги эълонлар", callback_data="admin:pending")],
+        [InlineKeyboardButton(text="📥 Сотувчилар юборган эълонлар", callback_data="admin:pending")],
+        [InlineKeyboardButton(text="📢 Барча машина эълонлари", callback_data="admin:catalog")],
         [InlineKeyboardButton(text="➕ Эълон қўшиш", callback_data="admin:add")],
         [InlineKeyboardButton(text="✏️ Эълонни таҳрирлаш", callback_data="admin:editlist")],
         [InlineKeyboardButton(text="🗑 Эълонни ўчириш", callback_data="admin:deletelist")],
@@ -869,6 +882,15 @@ def admin_menu():
         [InlineKeyboardButton(text="📩 Харидор мурожаатлари", callback_data="admin:buyers")],
         [InlineKeyboardButton(text="📊 Статистика", callback_data="admin:stats")]
     ])
+
+
+def admin_back_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(
+            text="↩️ Админ панелга қайтиш",
+            callback_data="admin:home"
+        )
+    ]])
 
 
 def channel_menu(channels):
@@ -885,6 +907,7 @@ def channel_menu(channels):
             callback_data="admin:channel:add"
         )
     ])
+    rows.append(admin_back_keyboard().inline_keyboard[0])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -898,7 +921,7 @@ def channel_confirmation_keyboard():
             text="❌ Бекор қилиш",
             callback_data="admin:channel:cancel"
         )
-    ]])
+    ], *admin_back_keyboard().inline_keyboard])
 
 
 def subscription_keyboard(channels):
@@ -937,7 +960,8 @@ def seller_review_keyboard(car_id):
                 text="❌ Рад этиш",
                 callback_data=f"seller:reject:{car_id}"
             )
-        ]
+        ],
+        *admin_back_keyboard().inline_keyboard
     ])
 
 
@@ -947,7 +971,7 @@ def instagram_manual_keyboard(car_id):
             text="✅ Instagram’га жойладим",
             callback_data=f"seller:instagram:done:{car_id}"
         )
-    ]])
+    ], *admin_back_keyboard().inline_keyboard])
 
 
 def seller_broadcast_keyboard(car_id):
@@ -961,7 +985,8 @@ def seller_broadcast_keyboard(car_id):
                 text="↩️ Қайтиш",
                 callback_data=f"seller:cancelpublish:{car_id}"
             )
-        ]
+        ],
+        *admin_back_keyboard().inline_keyboard
     ])
 
 
@@ -975,14 +1000,12 @@ AD_PACKAGE_DETAILS = {
 }
 
 SETTING_LABELS = {
-    "paid_subscriber_threshold": "Обуналар чегараси",
-    "subscriber_channel": "Чегара текшириладиган Telegram канал",
-    "price_telegram_1": "Telegram 1 марта нархи",
-    "price_telegram_3": "Telegram 3 марта нархи",
-    "price_instagram_1": "Instagram 1 марта нархи",
-    "price_instagram_3": "Instagram 3 марта нархи",
-    "price_combo_1": "Telegram + Instagram 1 марта нархи",
-    "price_combo_3": "Telegram + Instagram 3 марта нархи",
+    "price_telegram_1": "Telegram — 1 марта жойлаш нархи",
+    "price_telegram_3": "Telegram — 3 марта (1 ой ичида) нархи",
+    "price_instagram_1": "Instagram — 1 марта жойлаш нархи",
+    "price_instagram_3": "Instagram — 3 марта (1 ой ичида) нархи",
+    "price_combo_1": "Telegram + Instagram — 1 марта нархи",
+    "price_combo_3": "Telegram + Instagram — 3 марта (1 ой ичида) нархи",
     "telegram_page_url": "Telegram саҳифа ҳаволаси",
     "instagram_page_url": "Instagram саҳифа ҳаволаси",
     "payment_card_number": "Тўлов картаси рақами",
@@ -1029,7 +1052,8 @@ def admin_broadcast_keyboard(car_id, channels, selected):
         [InlineKeyboardButton(
             text="❌ Бекор қилиш",
             callback_data=f"admin:broadcast:cancel:{car_id}"
-        )]
+        )],
+        *admin_back_keyboard().inline_keyboard
     ])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -1042,6 +1066,7 @@ def admin_settings_keyboard():
         )]
         for key in SETTING_LABELS
     ]
+    rows.extend(admin_back_keyboard().inline_keyboard)
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -1057,6 +1082,12 @@ MENU_ACTIONS = {
 
 @dp.message(F.text.in_(MENU_ACTIONS))
 async def route_menu_action(message: Message, state: FSMContext):
+    if (
+        message.from_user.id == ADMIN_ID
+        and message.text in {"📞 Администраторга ёзиш", "🚘 Машина сотиш"}
+    ):
+        await open_admin_panel(message, state)
+        return
     await state.clear()
     handlers = {
         "🔍 Машина қидириш": search_start,
@@ -1124,17 +1155,33 @@ async def admin_command(message: Message, state: FSMContext):
     if message.from_user.id != ADMIN_ID:
         await message.answer("⛔ Администратор панелига рухсат йўқ.")
         return
-    await state.clear()
-    await message.answer("⚙️ Администратор панели:", reply_markup=admin_menu())
+    await send_admin_panel(message, state)
 
 
 # ================= ЭЪЛОН ҚЎШИШ =================
+async def send_admin_panel(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer(
+        "⚙️ Администратор панели:",
+        reply_markup=main_menu(is_admin=True)
+    )
+    await message.answer("Бўлимни танланг:", reply_markup=admin_menu())
+
+
 @dp.message(F.text == "⚙️ Администратор панели")
 async def open_admin_panel(message: Message, state: FSMContext):
     if message.from_user.id != ADMIN_ID:
         return
-    await state.clear()
-    await message.answer("⚙️ Администратор панели:", reply_markup=admin_menu())
+    await send_admin_panel(message, state)
+
+
+@dp.callback_query(F.data == "admin:home")
+async def admin_home(callback: CallbackQuery, state: FSMContext):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Рухсат йўқ.", show_alert=True)
+        return
+    await send_admin_panel(callback.message, state)
+    await callback.answer()
 
 
 @dp.callback_query(F.data == "admin:settings")
@@ -1149,8 +1196,8 @@ async def admin_ad_settings(callback: CallbackQuery, state: FSMContext):
     )
     text = (
         "💳 РЕКЛАМА ВА ТЎЛОВ СОЗЛАМАЛАРИ\n\n"
-        f"Чегара: {get_setting('paid_subscriber_threshold')} обуначи\n"
-        f"Текшириладиган канал: {get_setting('subscriber_channel')}\n"
+        "Ҳар бир Telegram фойдаланувчисига биринчи эълон бепул; "
+        "кейингилари танланган тариф бўйича пуллик.\n"
         f"Telegram: {get_setting('telegram_page_url')}\n"
         f"Instagram: {get_setting('instagram_page_url')}\n"
         f"Карта: {card_state}\n"
@@ -1181,7 +1228,8 @@ async def admin_edit_setting(callback: CallbackQuery, state: FSMContext):
     await state.update_data(setting_key=key)
     await state.set_state(AdminSettings.value)
     await callback.message.answer(
-        f"✏️ Янги қийматни юборинг: {SETTING_LABELS[key]}"
+        f"✏️ Янги қийматни юборинг: {SETTING_LABELS[key]}",
+        reply_markup=admin_back_keyboard()
     )
     await callback.answer()
 
@@ -1197,7 +1245,6 @@ async def save_admin_setting(message: Message, state: FSMContext):
 
     value = message.text.strip()
     if key in {
-        "paid_subscriber_threshold",
         "price_telegram_1", "price_telegram_3",
         "price_instagram_1", "price_instagram_3",
         "price_combo_1", "price_combo_3"
@@ -1206,12 +1253,6 @@ async def save_admin_setting(message: Message, state: FSMContext):
             await message.answer("❗ 0 дан катта бутун сон киритинг.")
             return
         value = str(int(value))
-    elif key == "subscriber_channel":
-        channel_id, error = parse_channel_identifier(value)
-        if error:
-            await message.answer(f"❗ {error}")
-            return
-        value = str(channel_id)
     elif key in {"telegram_page_url", "instagram_page_url"}:
         url = value if "://" in value else f"https://{value}"
         parsed = urlparse(url)
@@ -1241,9 +1282,20 @@ async def save_admin_setting(message: Message, state: FSMContext):
             return
 
     set_setting(key, value)
+    if get_setting(key) != value:
+        await message.answer(
+            f"❌ {SETTING_LABELS[key]} базага сақланмади. "
+            "DB_PATH ва маълумотлар базаси рухсатларини текширинг."
+        )
+        return
+    displayed_value = value
+    if key == "payment_card_number":
+        displayed_value = f"**** **** **** {value[-4:]}"
+    elif key.startswith("price_"):
+        displayed_value = format_sum(value)
     await state.clear()
     await message.answer(
-        f"✅ {SETTING_LABELS[key]} янгиланди.",
+        f"✅ {SETTING_LABELS[key]} базага сақланди: {displayed_value}",
         reply_markup=admin_menu()
     )
 
@@ -1258,7 +1310,10 @@ async def admin_pending_list(callback: CallbackQuery, state: FSMContext):
     cars = get_pending_cars()
     instagram_cars = get_pending_instagram_cars()
     if not cars and not instagram_cars:
-        await callback.message.answer("📥 Кўриб чиқиш учун янги эълон йўқ.")
+        await callback.message.answer(
+            "📥 Кўриб чиқиш учун янги эълон йўқ.",
+            reply_markup=admin_back_keyboard()
+        )
         await callback.answer()
         return
 
@@ -1353,7 +1408,8 @@ async def admin_add_channel(callback: CallbackQuery, state: FSMContext):
     await callback.message.answer(
         "Канал ҳаволасини (https://t.me/kanal ёки @kanal) юборинг.\n"
         "Ёпиқ канал учун -100... кўринишидаги ID'сини киритинг. "
-        "Бот канал администратори бўлиб, пост ёзиш ҳуқуқига эга бўлиши шарт."
+        "Бот канал администратори бўлиб, пост ёзиш ҳуқуқига эга бўлиши шарт.",
+        reply_markup=admin_back_keyboard()
     )
     await callback.answer()
 
@@ -1541,7 +1597,11 @@ async def cancel_channel_add(callback: CallbackQuery, state: FSMContext):
         return
     await state.clear()
     await callback.message.edit_reply_markup(reply_markup=None)
-    await callback.answer("Канал қўшиш бекор қилинди.")
+    await callback.message.answer(
+        "Канал қўшиш бекор қилинди.",
+        reply_markup=channel_menu(get_channels())
+    )
+    await callback.answer()
 
 
 @dp.callback_query(F.data.startswith("admin:channel:remove:"))
@@ -1567,8 +1627,11 @@ async def admin_add_callback(callback: CallbackQuery, state: FSMContext):
         return
     await state.clear()
     await state.update_data(seller_submission=False)
-    await state.set_state(CarForm.brand)
-    await callback.message.answer("🚘 Машина моделини киритинг:")
+    await start_car_form(
+        callback.message,
+        state,
+        reply_markup=admin_back_keyboard()
+    )
     await callback.answer()
 
 
@@ -1605,16 +1668,19 @@ def ad_offer_text():
         f"{format_sum(get_setting('price_telegram_1'))}\n"
         "🌐 1 марталик Instagram эълони: "
         f"{format_sum(get_setting('price_instagram_1'))}\n\n"
+
         "📩 3 марталик Telegram эълони: "
-        f"{format_sum(get_setting('price_telegram_3'))}\n"
+        f"{format_sum(get_setting('price_telegram_3'))} "
+        "(1 ой ичида, тахминан ҳар 10 кунда)\n"
         "🌐 3 марталик Instagram эълони: "
-        f"{format_sum(get_setting('price_instagram_3'))}\n\n"
+        f"{format_sum(get_setting('price_instagram_3'))} "
+        "(1 ой ичида, тахминан ҳар 10 кунда)\n\n"
         "🔥 Telegram ва Instagram учун биргаликда:\n"
         "1 марта: "
         f"{format_sum(get_setting('price_combo_1'))}\n"
         "3 марта: "
         f"{format_sum(get_setting('price_combo_3'))} "
-        "(ҳар 3 кунда бир марта)\n\n"
+        "(1 ой ичида, тахминан ҳар 10 кунда)\n\n"
         "Instagram эълонлари администратор томонидан қўлда жойланади.\n\n"
         "Асосий Telegram каналимиз: 👇\n"
         f"{get_setting('telegram_page_url')}\n\n"
@@ -1623,27 +1689,31 @@ def ad_offer_text():
     )
 
 
-async def begin_seller_form(message: Message, state: FSMContext):
-    try:
-        threshold = int(get_setting("paid_subscriber_threshold"))
-        subscriber_count = await bot.get_chat_member_count(
-            get_setting("subscriber_channel")
-        )
-    except (TypeError, ValueError) as error:
-        await message.answer(
-            f"❌ Реклама тўлов чегараси созламаси нотўғри: {error}"
-        )
-        return
-    except Exception as error:
-        await message.answer(
-            "❌ Обуначилар сонини текшириб бўлмади. "
-            "Администратор канал ID'си ва бот ҳуқуқларини текширсин.\n"
-            f"Хатолик: {error}"
-        )
-        return
+def car_form_checklist():
+    return (
+        "Машина сотиш учун маълумотларни қуйидаги тартибда юборинг:\n"
+        "✅ Расм (1 тадан 4 тагача)\n"
+        "✅ Модель\n✅ Позиция\n✅ Краска\n✅ Ранги\n✅ Йили\n"
+        "✅ Пробег\n✅ Ёқилғи\n✅ Нархи\n✅ Телефон\n✅ Вилоят"
+    )
 
+
+async def start_car_form(message: Message, state: FSMContext, intro="",
+                         reply_markup=None):
+    await state.update_data(photos=[])
+    await state.set_state(CarForm.photo)
+    text = (intro + "\n\n" if intro else "") + car_form_checklist()
+    text += (
+        "\n\n📸 1-қадам: машина расмларини юборинг "
+        f"(1 тадан {MAX_PHOTOS} тагача)."
+        "\nРасмларни тугатгач «Тайёр» деб ёзинг."
+    )
+    await message.answer(text, reply_markup=reply_markup)
+
+
+async def begin_seller_form(message: Message, state: FSMContext):
     await state.clear()
-    requires_payment = subscriber_count >= threshold
+    requires_payment = has_previous_seller_ad(message.from_user.id)
     await state.update_data(
         seller_submission=True, payment_required=requires_payment
     )
@@ -1660,24 +1730,21 @@ async def begin_seller_form(message: Message, state: FSMContext):
         await state.set_state(SellerPackage.choose)
         await message.answer(
             ad_offer_text()
-            + "\n\nПакетни танланг. Машина маълумотлари ва расмларидан "
-            "кейин тўлов чекини юбориш шарт:",
+            + "\n\nБу Telegram ID учун биринчи эълон бепул бўлган. "
+            "Янги эълон учун пакетни танланг ва маълумотлардан кейин "
+            "тўлов чекини юборинг:",
             reply_markup=seller_package_keyboard()
         )
         return
 
-    await state.set_state(CarForm.brand)
-    await message.answer(
-        "Машина сотиш учун қуйидаги маълумотларни юборинг:\n"
-        "✅ Расм (1 тадан 4 тагача)\n"
-        "✅ Модель\n✅ Позиция\n✅ Краска\n✅ Ранги\n✅ Йили\n"
-        "✅ Пробег\n✅ Ёқилғи\n✅ Нархи\n✅ Телефон\n✅ Вилоят\n\n"
-        "🚘 Машина моделини киритинг:"
-    )
+    await start_car_form(message, state)
 
 
 @dp.message(F.text == "🚘 Машина сотиш")
 async def start_seller_listing(message: Message, state: FSMContext):
+    if message.from_user.id == ADMIN_ID:
+        await open_admin_panel(message, state)
+        return
     channels = get_channels()
     if not channels:
         await message.answer(
@@ -1792,16 +1859,14 @@ async def choose_seller_package(
             "awaiting_manual" if includes_instagram else "not_required"
         )
     )
-    await state.set_state(CarForm.brand)
-    await callback.message.answer(
-        "Машина сотиш учун қуйидаги маълумотларни юборинг:\n"
-        "✅ Расм (1 тадан 4 тагача)\n"
-        "✅ Модель\n✅ Позиция\n✅ Краска\n✅ Ранги\n✅ Йили\n"
-        "✅ Пробег\n✅ Ёқилғи\n✅ Нархи\n✅ Телефон\n✅ Вилоят\n\n"
-        f"💳 Танланган тариф: {platform}, {count} марта — "
-        f"{format_sum(get_setting(price_key))}.\n"
-        "Барча маълумот ва расмлардан кейин тўлов чекини юборинг.\n\n"
-        "🚘 Машина моделини киритинг:"
+    await start_car_form(
+        callback.message,
+        state,
+        intro=(
+            f"💳 Танланган тариф: {platform}, {count} марта — "
+            f"{format_sum(get_setting(price_key))}.\n"
+            "Барча маълумотлардан кейин тўлов чекини юборинг."
+        )
     )
     await callback.answer()
 
@@ -1810,73 +1875,84 @@ async def choose_seller_package(
 async def get_brand(message: Message, state: FSMContext):
     await state.update_data(brand=message.text)
     await state.set_state(CarForm.position)
-    await message.answer("🔢 Позициясини киритинг:")
+    await message.answer("3️⃣ Позициясини киритинг:")
 
 
 @dp.message(CarForm.position)
 async def get_position(message: Message, state: FSMContext):
     await state.update_data(position=message.text)
     await state.set_state(CarForm.paint)
-    await message.answer("🔄 Краска ҳолатини киритинг:")
+    await message.answer("4️⃣ Краска ҳолатини киритинг:")
 
 
 @dp.message(CarForm.paint)
 async def get_paint(message: Message, state: FSMContext):
     await state.update_data(paint=message.text)
     await state.set_state(CarForm.color)
-    await message.answer("♻️ Машина рангини киритинг:")
+    await message.answer("5️⃣ Машина рангини киритинг:")
 
 
 @dp.message(CarForm.color)
 async def get_color(message: Message, state: FSMContext):
     await state.update_data(color=message.text)
     await state.set_state(CarForm.year)
-    await message.answer("📅 Машина йилини киритинг:")
+    await message.answer("6️⃣ Машина йилини киритинг:")
 
 
 @dp.message(CarForm.year)
 async def get_year(message: Message, state: FSMContext):
     await state.update_data(year=message.text)
     await state.set_state(CarForm.mileage)
-    await message.answer("🛣 Пробегини киритинг:")
+    await message.answer("7️⃣ Пробегини киритинг:")
 
 
 @dp.message(CarForm.mileage)
 async def get_mileage(message: Message, state: FSMContext):
     await state.update_data(mileage=message.text)
     await state.set_state(CarForm.fuel)
-    await message.answer("⛽ Ёқилғи турини киритинг:")
+    await message.answer("8️⃣ Ёқилғи турини киритинг:")
 
 
 @dp.message(CarForm.fuel)
 async def get_fuel(message: Message, state: FSMContext):
     await state.update_data(fuel=message.text)
     await state.set_state(CarForm.price)
-    await message.answer("💰 Нархини киритинг:")
+    await message.answer("9️⃣ Нархини киритинг:")
 
 
 @dp.message(CarForm.price)
 async def get_price(message: Message, state: FSMContext):
     await state.update_data(price=message.text)
     await state.set_state(CarForm.phone)
-    await message.answer("📞 Телефон рақамини киритинг:")
+    await message.answer("🔟 Телефон рақамини киритинг:")
 
 
 @dp.message(CarForm.phone)
 async def get_phone(message: Message, state: FSMContext):
     await state.update_data(phone=message.text)
     await state.set_state(CarForm.location)
-    await message.answer("📍 Шаҳар ёки туманни киритинг:")
+    await message.answer("1️⃣1️⃣ Вилоят ва туманни киритинг:")
+
+
+async def finish_car_details(message: Message, state: FSMContext, data):
+    if data.get("payment_required"):
+        await state.set_state(SellerPayment.receipt)
+        amount = format_sum(data["payment_amount"])
+        await message.answer(
+            "💳 Тўловни қуйидаги картага амалга оширинг:\n"
+            f"Карта: {get_setting('payment_card_number')}\n"
+            f"Карта эгаси: {get_setting('payment_card_holder')}\n"
+            f"Сумма: {amount}\n\n"
+            "✅ Тўлов чекининг расмини юборинг. Чексиз эълон қабул қилинмайди."
+        )
+        return
+    await save_and_submit_car(message, state, data)
 
 
 @dp.message(CarForm.location)
 async def get_location(message: Message, state: FSMContext):
-    await state.update_data(location=message.text, photos=[])
-    await state.set_state(CarForm.photo)
-    await message.answer(
-        f"📸 Машина расмларини юборинг (1 тадан {MAX_PHOTOS} тагача).\n"
-        "Расмларни тугатгач «Тайёр» деб ёзинг."
-    )
+    await state.update_data(location=message.text)
+    await finish_car_details(message, state, await state.get_data())
 
 
 @dp.message(CarForm.photo, F.photo)
@@ -1906,19 +1982,8 @@ async def finish_photos(message: Message, state: FSMContext):
         await message.answer("❗ Аввал камида битта расм юборинг.")
         return
 
-    if data.get("payment_required"):
-        await state.set_state(SellerPayment.receipt)
-        amount = format_sum(data["payment_amount"])
-        await message.answer(
-            "💳 Тўловни қуйидаги картага амалга оширинг:\n"
-            f"Карта: {get_setting('payment_card_number')}\n"
-            f"Карта эгаси: {get_setting('payment_card_holder')}\n"
-            f"Сумма: {amount}\n\n"
-            "✅ Тўлов чекининг расмини юборинг. Чексиз эълон қабул қилинмайди."
-        )
-        return
-
-    await save_and_submit_car(message, state, data)
+    await state.set_state(CarForm.brand)
+    await message.answer("2️⃣ Машина моделини киритинг:")
 
 
 async def save_and_submit_car(
@@ -2098,7 +2163,11 @@ async def admin_broadcast_action(
     elif action == "cancel":
         await state.clear()
         await callback.message.edit_reply_markup(reply_markup=None)
-        await callback.answer("Тарқатиш бекор қилинди.")
+        await callback.message.answer(
+            "Тарқатиш бекор қилинди.",
+            reply_markup=admin_menu()
+        )
+        await callback.answer()
         return
     elif action == "send":
         if not selected:
@@ -2240,6 +2309,12 @@ async def show_seller_listings(message: Message, state: FSMContext):
 # ================= ХАРИДОРНИНГ АДМИНГА ХАБАРИ =================
 @dp.callback_query(F.data.startswith("contact:"))
 async def contact_from_car(callback: CallbackQuery, state: FSMContext):
+    if callback.from_user.id == ADMIN_ID:
+        await callback.answer(
+            "Сиз администраторсиз; бу тугма харидорлар учун.",
+            show_alert=True
+        )
+        return
     try:
         car_id = int(callback.data.split(":", 1)[1])
     except (ValueError, IndexError):
@@ -2262,6 +2337,9 @@ async def contact_from_car(callback: CallbackQuery, state: FSMContext):
 
 @dp.message(F.text == "📞 Администраторга ёзиш")
 async def contact_admin_general(message: Message, state: FSMContext):
+    if message.from_user.id == ADMIN_ID:
+        await open_admin_panel(message, state)
+        return
     await state.clear()
     await state.update_data(car_id=None)
     await state.set_state(ContactForm.message)
@@ -2392,7 +2470,10 @@ async def admin_buyer_list(callback: CallbackQuery, state: FSMContext):
     inquiries = get_recent_buyer_inquiries()
     latest_buyer = get_latest_buyer_conversation()
     if not buyers and not inquiries:
-        await callback.message.answer("Ҳали харидорлардан мурожаат келмаган.")
+        await callback.message.answer(
+            "Ҳали харидорлардан мурожаат келмаган.",
+            reply_markup=admin_back_keyboard()
+        )
         await callback.answer()
         return
 
@@ -2402,10 +2483,10 @@ async def admin_buyer_list(callback: CallbackQuery, state: FSMContext):
             f"{latest_buyer['user_id']}",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
                 InlineKeyboardButton(
-                    text="✉️ Охирги фойдаланувчига ёзиш",
+                    text="✉️ Охирги фойдаланувчи билан алоқа",
                     callback_data=f"admin:chat:{latest_buyer['user_id']}"
                 )
-            ]])
+            ], *admin_back_keyboard().inline_keyboard])
         )
 
     if inquiries:
@@ -2444,6 +2525,10 @@ async def admin_buyer_list(callback: CallbackQuery, state: FSMContext):
             "Фаол суҳбатга жавоб бериш учун фойдаланувчини танланг:",
             reply_markup=keyboard
         )
+    await callback.message.answer(
+        "Мурожаатлар панели:",
+        reply_markup=admin_back_keyboard()
+    )
     await callback.answer()
 
 
@@ -2468,7 +2553,8 @@ async def admin_select_buyer(callback: CallbackQuery, state: FSMContext):
     await state.set_state(AdminChat.message)
     await callback.message.answer(
         f"✉️ {user_id} рақамли фойдаланувчига хабар ёзинг. "
-        "Суҳбатни тугатиш учун /cancel юборинг."
+        "Суҳбатни тугатиш учун /cancel юборинг.",
+        reply_markup=admin_back_keyboard()
     )
     await callback.answer()
 
@@ -2585,7 +2671,11 @@ async def search_cars(message: Message, state: FSMContext):
     for car in rows:
         photos = json.loads(car["photos"] or "[]")
         text = format_car(car)
-        keyboard = contact_keyboard(car["id"])
+        keyboard = (
+            admin_back_keyboard()
+            if message.from_user.id == ADMIN_ID
+            else contact_keyboard(car["id"])
+        )
         try:
             if photos:
                 await bot.send_photo(
@@ -2601,6 +2691,10 @@ async def search_cars(message: Message, state: FSMContext):
 @dp.message(F.text == "📢 Барча эълонлар")
 async def show_channel(message: Message, state: FSMContext):
     await state.clear()
+    if message.from_user.id == ADMIN_ID:
+        await send_admin_catalog(message)
+        return
+
     cars = get_public_cars()
     if not cars:
         await message.answer("Ҳозирча эълон қилинган машиналар йўқ.")
@@ -2618,6 +2712,77 @@ async def show_channel(message: Message, state: FSMContext):
             )
         else:
             await message.answer(text, reply_markup=keyboard)
+
+
+async def send_admin_catalog(message: Message):
+    cars = [
+        car for car in get_all_cars(100)
+        if car["status"] in {
+            "published", "pending", "draft", "instagram_pending"
+        }
+    ]
+    if not cars:
+        await message.answer(
+            "Ҳозирча гуруҳга жойланган ёки кўриб чиқиш керак бўлган "
+            "машина эълонлари йўқ.",
+            reply_markup=admin_back_keyboard()
+        )
+        return
+
+    await message.answer(
+        f"🚘 Машина эълонлари: {len(cars)} та "
+        "(гуруҳга жойланган ва фойдаланувчилар юборган)."
+    )
+    status_labels = {
+        "published": "✅ Гуруҳ/каналларга жойланган",
+        "pending": "📥 Фойдаланувчи юборган — тасдиқ кутяпти",
+        "draft": "📝 Каналга тарқатиш кутяпти",
+        "instagram_pending": "📸 Instagram’га жойлаш кутяпти"
+    }
+    for car in cars:
+        text = (
+            f"📌 Ҳолати: {status_labels[car['status']]}\n"
+            f"{format_car(car)}"
+        )
+        if car["seller_user_id"]:
+            text += f"\n👤 Сотувчи ID: {car['seller_user_id']}"
+        if car["status"] == "pending":
+            keyboard = seller_review_keyboard(car["id"])
+        elif car["status"] == "draft":
+            keyboard = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(
+                    text="📣 Каналларга тарқатиш",
+                    callback_data=f"admin:broadcast:open:{car['id']}"
+                )],
+                *admin_back_keyboard().inline_keyboard
+            ])
+        elif (
+            car["status"] == "instagram_pending"
+            and car["instagram_status"] == "awaiting_manual"
+        ):
+            keyboard = instagram_manual_keyboard(car["id"])
+        else:
+            keyboard = admin_back_keyboard()
+        photos = json.loads(car["photos"] or "[]")
+        if photos:
+            await bot.send_photo(
+                message.chat.id,
+                photos[0],
+                caption=text,
+                reply_markup=keyboard
+            )
+        else:
+            await message.answer(text, reply_markup=keyboard)
+
+
+@dp.callback_query(F.data == "admin:catalog")
+async def admin_catalog(callback: CallbackQuery, state: FSMContext):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Рухсат йўқ.", show_alert=True)
+        return
+    await state.clear()
+    await send_admin_catalog(callback.message)
+    await callback.answer()
 
 
 @dp.callback_query(F.data.startswith("seller:approve:"))
@@ -2726,7 +2891,9 @@ async def publish_seller_listing(
 
     update_car_status(car_id, "published")
     next_at = (
-        (datetime.now() + timedelta(days=3)).isoformat(timespec="seconds")
+        (datetime.now() + timedelta(days=PROMOTION_INTERVAL_DAYS)).isoformat(
+            timespec="seconds"
+        )
         if post_total > 1 else None
     )
     update_promotion_progress(car_id, count=1, next_at=next_at)
@@ -2847,7 +3014,9 @@ async def confirm_instagram_publication(
 
     count = car["instagram_count"] + 1
     next_at = (
-        (datetime.now() + timedelta(days=3)).isoformat(timespec="seconds")
+        (datetime.now() + timedelta(days=PROMOTION_INTERVAL_DAYS)).isoformat(
+            timespec="seconds"
+        )
         if count < car["instagram_total"] else None
     )
     next_status = "scheduled" if next_at else "published"
@@ -2857,7 +3026,8 @@ async def confirm_instagram_publication(
     if next_at:
         await callback.message.answer(
             f"✅ Instagram нашри {count}/{car['instagram_total']} деб белгилади. "
-            "Кейинги нашр 3 кундан кейин админга эслатилади."
+            f"Кейинги нашр {PROMOTION_INTERVAL_DAYS} кундан кейин админга "
+            "эслатилади."
         )
     else:
         if car["promotion_total"] == 0:
@@ -2883,7 +3053,10 @@ async def admin_edit_list(callback: CallbackQuery, state: FSMContext):
     await state.clear()
     cars = get_all_cars(20)
     if not cars:
-        await callback.message.answer("Ҳозирча эълонлар йўқ.")
+        await callback.message.answer(
+            "Ҳозирча эълонлар йўқ.",
+            reply_markup=admin_back_keyboard()
+        )
     for car in cars:
         status = {
             "pending": "кўриб чиқилмоқда",
@@ -2892,21 +3065,20 @@ async def admin_edit_list(callback: CallbackQuery, state: FSMContext):
             "instagram_pending": "Instagram’да жойлаш кутиляпти",
             "draft": "каналларга тарқатилмаган"
         }.get(car["status"], car["status"])
-        buttons = [InlineKeyboardButton(
+        buttons = [[InlineKeyboardButton(
             text="Таҳрирлаш",
             callback_data=f"edit:{car['id']}"
-        )]
+        )]]
         if car["status"] == "draft":
-            buttons.append(InlineKeyboardButton(
+            buttons.append([InlineKeyboardButton(
                 text="📣 Каналларга тарқатиш",
                 callback_data=f"admin:broadcast:open:{car['id']}"
-            ))
+            )])
+        buttons.extend(admin_back_keyboard().inline_keyboard)
         await callback.message.answer(
             f"✏️ Эълон №{car['id']} — {car['brand']} | "
             f"{car['year']} | {car['price']}\nҲолати: {status}",
-            reply_markup=InlineKeyboardMarkup(
-                inline_keyboard=[[button] for button in buttons]
-            )
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)
         )
     await callback.answer()
 
@@ -2938,7 +3110,9 @@ async def choose_edit_field(callback: CallbackQuery, state: FSMContext):
     ]
     await callback.message.answer(
         f"Эълон №{car_id}. Қайси маълумотни ўзгартирасиз?",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=buttons + admin_back_keyboard().inline_keyboard
+        )
     )
     await callback.answer()
 
@@ -2952,7 +3126,10 @@ async def edit_field_prompt(callback: CallbackQuery, state: FSMContext):
     await state.clear()
     await state.update_data(edit_car_id=int(car_id), edit_field=field)
     await state.set_state(EditForm.value)
-    await callback.message.answer("Янги қийматни ёзинг:")
+    await callback.message.answer(
+        "Янги қийматни ёзинг:",
+        reply_markup=admin_back_keyboard()
+    )
     await callback.answer()
 
 
@@ -3026,7 +3203,7 @@ async def save_edited_field(message: Message, state: FSMContext):
             )
         if not publish_errors and channels:
             next_at = (
-                (datetime.now() + timedelta(days=3)).isoformat(
+                (datetime.now() + timedelta(days=PROMOTION_INTERVAL_DAYS)).isoformat(
                     timespec="seconds"
                 )
                 if car["promotion_total"] > 1 else None
@@ -3057,7 +3234,10 @@ async def admin_delete_list(callback: CallbackQuery, state: FSMContext):
     await state.clear()
     cars = get_all_cars(20)
     if not cars:
-        await callback.message.answer("Ўчириш учун эълон йўқ.")
+        await callback.message.answer(
+            "Ўчириш учун эълон йўқ.",
+            reply_markup=admin_back_keyboard()
+        )
     for car in cars:
         status = {
             "pending": "кўриб чиқилмоқда",
@@ -3073,7 +3253,8 @@ async def admin_delete_list(callback: CallbackQuery, state: FSMContext):
                 [InlineKeyboardButton(
                     text="❌ Ўчириш",
                     callback_data=f"delete:{car['id']}"
-                )]
+                )],
+                *admin_back_keyboard().inline_keyboard
             ])
         )
     await callback.answer()
@@ -3141,7 +3322,8 @@ async def admin_stats(callback: CallbackQuery, state: FSMContext):
         f"❌ Рад этилган: {rejected}\n"
         f"📝 Тарқатилмаган: {drafts}\n"
         f"📸 Instagram нашри кутиляпти: {instagram_pending}\n"
-        f"📅 Бугун қўшилган: {today_count}"
+        f"📅 Бугун қўшилган: {today_count}",
+        reply_markup=admin_back_keyboard()
     )
     await callback.answer()
 
@@ -3199,7 +3381,7 @@ async def promotion_scheduler():
 
                 count = occurrence
                 next_at = (
-                    (datetime.now() + timedelta(days=3)).isoformat(
+                    (datetime.now() + timedelta(days=PROMOTION_INTERVAL_DAYS)).isoformat(
                         timespec="seconds"
                     )
                     if count < car["promotion_total"] else None
