@@ -897,9 +897,12 @@ class AdminSettings(StatesGroup):
 
 
 # ================= КЛАВИАТУРАЛАР =================
-def main_menu(is_admin=False):
+def main_menu(is_admin=False, include_admin_entry=False):
     if is_admin:
-        rows = [[KeyboardButton(text="⚙️ Администратор панели")]]
+        rows = [
+            [KeyboardButton(text="⚙️ Администратор панели")],
+            [KeyboardButton(text="↩️ Орқага қайтиш")]
+        ]
     else:
         rows = [
             [KeyboardButton(text="🔍 Машина қидириш")],
@@ -910,6 +913,8 @@ def main_menu(is_admin=False):
             [KeyboardButton(text="🚘 Машина сотиш")],
             [KeyboardButton(text="📞 Администраторга ёзиш")]
         ]
+        if include_admin_entry:
+            rows.append([KeyboardButton(text="⚙️ Администратор панели")])
     return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
 
 
@@ -1200,6 +1205,15 @@ async def cancel_by_text(message: Message, state: FSMContext):
     await message.answer(
         "❎ Суҳбат тугатилди.",
         reply_markup=main_menu(is_admin(message.from_user.id))
+    )
+
+
+@dp.message(F.text == "↩️ Орқага қайтиш", F.from_user.id.in_(ADMIN_IDS))
+async def admin_back_to_user_menu(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer(
+        "↩️ Асосий менюга қайтдингиз.",
+        reply_markup=main_menu(include_admin_entry=True)
     )
 
 
