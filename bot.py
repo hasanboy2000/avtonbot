@@ -1117,7 +1117,9 @@ async def finish_photos(message: Message, state: FSMContext):
                 reply_markup=seller_review_keyboard(car_id)
             )
             await message.answer(
-                f"✅ Эълонингиз администраторга юборилди. "
+                "📋 Сиз киритган машина маълумотлари:\n\n"
+                f"{format_car(car)}\n\n"
+                "✅ Эълонингиз администраторга юборилди. "
                 f"Тасдиқлангач каналга чиқади. Рақами: {car_id}",
                 reply_markup=main_menu(message.from_user.id == ADMIN_ID)
             )
@@ -1204,31 +1206,62 @@ async def send_buyer_message(message: Message, state: FSMContext):
 async def forward_buyer_message(message: Message, user, car_id=None, car=None):
     username = f"@{user.username}" if user.username else "Username йўқ"
     try:
-        copied = await bot.copy_message(
-            chat_id=ADMIN_ID,
-            from_chat_id=message.chat.id,
-            message_id=message.message_id
-        )
-        header = await bot.send_message(
-            ADMIN_ID,
+        header = (
             "📩 ЯНГИ ХАРИДОР МУРОЖААТИ\n\n"
             f"👤 Исм: {user.full_name}\n"
             f"🔗 Username: {username}\n"
             f"🆔 Telegram ID: {user.id}\n"
             + (f"🚘 Эълон: №{car_id} — {car['brand']}\n" if car else "")
-            + f"📨 Харидор хабари ID: {copied.message_id}\n"
-            "👇 Харидорга жавоб бериш учун ушбу хабарга ёки "
-            "ундан юқоридаги кўчирилган хабарга Reply қилинг."
         )
-        save_admin_reply_link(copied.message_id, user.id)
-        save_admin_reply_link(header.message_id, user.id)
+        text_notification = (
+            f"{header}\n💬 Хабар:\n{message.text}"
+            if message.text is not None else None
+        )
+        caption_notification = (
+            f"{header}\n💬 Хабар:\n{message.caption}"
+            if message.caption is not None else None
+        )
+        if text_notification is not None and len(text_notification) <= 4096:
+            admin_message = await bot.send_message(
+                ADMIN_ID, text_notification
+            )
+            reply_message_ids = [admin_message.message_id]
+        elif (
+            caption_notification is not None
+            and len(caption_notification) <= 1024
+        ):
+            copied = await bot.copy_message(
+                chat_id=ADMIN_ID,
+                from_chat_id=message.chat.id,
+                message_id=message.message_id,
+                caption=caption_notification
+            )
+            reply_message_ids = [copied.message_id]
+        else:
+            copied = await bot.copy_message(
+                chat_id=ADMIN_ID,
+                from_chat_id=message.chat.id,
+                message_id=message.message_id
+            )
+            admin_header = await bot.send_message(
+                ADMIN_ID,
+                f"{header}\n📨 Харидор хабари ID: {copied.message_id}\n"
+                "👇 Харидорга жавоб бериш учун ушбу хабарга ёки "
+                "ундан юқоридаги кўчирилган хабарга Reply қилинг."
+            )
+            reply_message_ids = [copied.message_id, admin_header.message_id]
+        for reply_message_id in reply_message_ids:
+            save_admin_reply_link(reply_message_id, user.id)
         save_buyer_conversation(user.id)
         await message.answer(
             "✅ Хабарингиз администраторга юборилди. Жавоб олиш учун шу ерда "
             "ёзишни давом эттиринг. Суҳбатни тугатиш учун /cancel ни юборинг.",
             reply_markup=main_menu(False)
         )
-        print(f"BUYER MESSAGE OK: user_id={user.id}, admin_header={header.message_id}")
+        print(
+            f"BUYER MESSAGE OK: user_id={user.id}, "
+            f"admin_message={reply_message_ids[0]}"
+        )
     except Exception as error:
         print(f"BUYER MESSAGE ERROR: user_id={user.id}: {type(error).__name__}: {error}")
         await message.answer(
@@ -1308,6 +1341,7 @@ async def admin_send_direct_message(message: Message, state: FSMContext):
             from_chat_id=message.chat.id,
             message_id=message.message_id
         )
+        save_admin_reply_link(message.message_id, user_id)
         await message.answer("✅ Хабар фойдаланувчига юборилди.")
     except Exception as error:
         print(
