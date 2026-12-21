@@ -1,0 +1,747 @@
+import asyncio
+import json
+import sqlite3
+from datetime import datetime
+
+from aiogram import Bot, Dispatcher, F
+from aiogram.filters import CommandStart, Command
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import (
+    Message, CallbackQuery, ReplyKeyboardMarkup, KeyboardButton,
+    InlineKeyboardMarkup, InlineKeyboardButton, InputMediaPhoto
+)
+
+# ================= НАСТРОЙКАЛАР =================
+TOKEN = "9276246996:AAHzykJEj12SOx9q6LvgtLcAB-dG0crhz9w"
+ADMIN_ID = 1213760743
+CHANNEL_ID = "@UZ_GM_onlayn"
+DB_NAME = "avtoon.db"
+MAX_PHOTOS = 10
+
+bot = Bot(token=TOKEN)
+dp = Dispatcher(storage=MemoryStorage())
+
+
+# ================= МАЪЛУМОТЛАР БАЗАСИ =================
+def db():
+    conn = sqlite3.connect(DB_NAME)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db():
+    with db() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS cars (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                brand TEXT NOT NULL,
+                position TEXT,
+                paint TEXT,
+                color TEXT,
+                year TEXT,
+                mileage TEXT,
+                fuel TEXT,
+                price TEXT,
+                phone TEXT,
+                location TEXT,
+                photos TEXT,
+                channel_ids TEXT,
+                created_at TEXT
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS admin_replies (
+                admin_message_id INTEGER PRIMARY KEY,
+                user_id INTEGER NOT NULL
+            )
+        """)
+
+
+def get_car(car_id):
+    with db() as conn:
+        return conn.execute(
+            "SELECT * FROM cars WHERE id = ?", (car_id,)
+        ).fetchone()
+
+
+def get_all_cars(limit=30):
+    with db() as conn:
+        return conn.execute(
+            "SELECT * FROM cars ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
+
+
+def format_car(car):
+    return (
+        f"🚘 Модель: {car['brand']}\n"
+        f"🔢 Позиция: {car['position']}\n"
+        f"🔄 Краска: {car['paint']}\n"
+        f"♻️ Ранги: {car['color']}\n"
+        f"📅 Йили: {car['year']}\n"
+        f"🛣 Пробег: {car['mileage']}\n"
+        f"⛽ Ёқилғи: {car['fuel']}\n"
+        f"💰 Нарх: {car['price']}\n"
+        f"📞 Телефон: {car['phone']}\n"
+        f"📍 Манзил: {car['location']}\n"
+        f"🆔 Эълон рақами: {car['id']}\n\n"
+        "‼️ Машинани кўрмасдан туриб пул юборманг.\n"
+        "Админ савдо учун жавобгар эмас."
+    )
+
+
+def save_car(data, photos):
+    with db() as conn:
+        cur = conn.execute("""
+            INSERT INTO cars
+            (brand, position, paint, color, year, mileage, fuel,
+             price, phone, location, photos, channel_ids, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            data["brand"], data["position"], data["paint"], data["color"],
+            data["year"], data["mileage"], data["fuel"], data["price"],
+            data["phone"], data["location"], json.dumps(photos), "[]",
+            datetime.now().strftime("%Y-%m-%d %H:%M")
+        ))
+        return cur.lastrowid
+
+
+def update_car_field(car_id, field, value):
+    allowed = {
+        "brand", "position", "paint", "color", "year",
+        "mileage", "fuel", "price", "phone", "location"
+    }
+    if field not in allowed:
+        return
+    with db() as conn:
+        conn.execute(
+            f"UPDATE cars SET {field} = ? WHERE id = ?",
+            (value, car_id)
+        )
+
+
+def save_channel_ids(car_id, ids):
+    with db() as conn:
+        conn.execute(
+            "UPDATE cars SET channel_ids = ? WHERE id = ?",
+            (json.dumps(ids), car_id)
+        )
+
+
+def delete_car_db(car_id):
+    with db() as conn:
+        conn.execute("DELETE FROM cars WHERE id = ?", (car_id,))
+
+
+def save_admin_reply_link(message_id, user_id):
+    with db() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO admin_replies VALUES (?, ?)",
+            (message_id, user_id)
+        )
+
+
+def get_admin_reply_user(message_id):
+    with db() as conn:
+        row = conn.execute(
+            "SELECT user_id FROM admin_replies WHERE admin_message_id = ?",
+            (message_id,)
+        ).fetchone()
+        return row["user_id"] if row else None
+
+
+# ================= ҲОЛАТЛАР =================
+class CarForm(StatesGroup):
+    brand = State()
+    position = State()
+    paint = State()
+    color = State()
+    year = State()
+    mileage = State()
+    fuel = State()
+    price = State()
+    phone = State()
+    location = State()
+    photo = State()
+
+
+class ContactForm(StatesGroup):
+    message = State()
+
+
+class SearchForm(StatesGroup):
+    query = State()
+
+
+class EditForm(StatesGroup):
+    value = State()
+
+
+# ================= КЛАВИАТУРАЛАР =================
+def main_menu(is_admin=False):
+    rows = [
+        [KeyboardButton(text="🔍 Машина қидириш")],
+        [KeyboardButton(text="📢 Барча эълонлар")],
+        [KeyboardButton(text="📞 Администраторга ёзиш")]
+    ]
+    if is_admin:
+        rows.append([KeyboardButton(text="⚙️ Администратор панели")])
+    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
+
+
+def admin_menu():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="➕ Эълон қўшиш", callback_data="admin:add")],
+        [InlineKeyboardButton(text="✏️ Эълонни таҳрирлаш", callback_data="admin:editlist")],
+        [InlineKeyboardButton(text="🗑 Эълонни ўчириш", callback_data="admin:deletelist")],
+        [InlineKeyboardButton(text="📊 Статистика", callback_data="admin:stats")]
+    ])
+
+
+def contact_keyboard(car_id):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text="✉️ Шу машина бўйича администраторга ёзиш",
+            callback_data=f"contact:{car_id}"
+        )]
+    ])
+
+
+# ================= УМУМИЙ БУЙРУҚЛАР =================
+@dp.message(CommandStart())
+async def start(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer(
+        "🚘 AVTOON UZ — автомобиль савдо ботига хуш келибсиз!\n\n"
+        "Машина қидиринг ёки администраторга мурожаат қилинг.",
+        reply_markup=main_menu(message.from_user.id == ADMIN_ID)
+    )
+
+
+@dp.message(Command("cancel"))
+async def cancel(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer("❎ Амал бекор қилинди.", reply_markup=main_menu(
+        message.from_user.id == ADMIN_ID
+    ))
+
+
+# ================= ЭЪЛОН ҚЎШИШ =================
+@dp.message(F.text == "⚙️ Администратор панели")
+async def open_admin_panel(message: Message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    await message.answer("⚙️ Администратор панели:", reply_markup=admin_menu())
+
+
+@dp.callback_query(F.data == "admin:add")
+async def admin_add_callback(callback: CallbackQuery, state: FSMContext):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Рухсат йўқ.", show_alert=True)
+        return
+    await state.clear()
+    await state.set_state(CarForm.brand)
+    await callback.message.answer("🚘 Машина моделини киритинг:")
+    await callback.answer()
+
+
+@dp.message(CarForm.brand)
+async def get_brand(message: Message, state: FSMContext):
+    await state.update_data(brand=message.text)
+    await state.set_state(CarForm.position)
+    await message.answer("🔢 Позициясини киритинг:")
+
+
+@dp.message(CarForm.position)
+async def get_position(message: Message, state: FSMContext):
+    await state.update_data(position=message.text)
+    await state.set_state(CarForm.paint)
+    await message.answer("🔄 Краска ҳолатини киритинг:")
+
+
+@dp.message(CarForm.paint)
+async def get_paint(message: Message, state: FSMContext):
+    await state.update_data(paint=message.text)
+    await state.set_state(CarForm.color)
+    await message.answer("♻️ Машина рангини киритинг:")
+
+
+@dp.message(CarForm.color)
+async def get_color(message: Message, state: FSMContext):
+    await state.update_data(color=message.text)
+    await state.set_state(CarForm.year)
+    await message.answer("📅 Машина йилини киритинг:")
+
+
+@dp.message(CarForm.year)
+async def get_year(message: Message, state: FSMContext):
+    await state.update_data(year=message.text)
+    await state.set_state(CarForm.mileage)
+    await message.answer("🛣 Пробегини киритинг:")
+
+
+@dp.message(CarForm.mileage)
+async def get_mileage(message: Message, state: FSMContext):
+    await state.update_data(mileage=message.text)
+    await state.set_state(CarForm.fuel)
+    await message.answer("⛽ Ёқилғи турини киритинг:")
+
+
+@dp.message(CarForm.fuel)
+async def get_fuel(message: Message, state: FSMContext):
+    await state.update_data(fuel=message.text)
+    await state.set_state(CarForm.price)
+    await message.answer("💰 Нархини киритинг:")
+
+
+@dp.message(CarForm.price)
+async def get_price(message: Message, state: FSMContext):
+    await state.update_data(price=message.text)
+    await state.set_state(CarForm.phone)
+    await message.answer("📞 Телефон рақамини киритинг:")
+
+
+@dp.message(CarForm.phone)
+async def get_phone(message: Message, state: FSMContext):
+    await state.update_data(phone=message.text)
+    await state.set_state(CarForm.location)
+    await message.answer("📍 Шаҳар ёки туманни киритинг:")
+
+
+@dp.message(CarForm.location)
+async def get_location(message: Message, state: FSMContext):
+    await state.update_data(location=message.text, photos=[])
+    await state.set_state(CarForm.photo)
+    await message.answer(
+        f"📸 Машина расмларини юборинг (1 тадан {MAX_PHOTOS} тагача).\n"
+        "Расмларни тугатгач «Тайёр» деб ёзинг."
+    )
+
+
+@dp.message(CarForm.photo, F.photo)
+async def get_photo(message: Message, state: FSMContext):
+    data = await state.get_data()
+    photos = data.get("photos", [])
+    if len(photos) >= MAX_PHOTOS:
+        await message.answer(f"❗ Кўпи билан {MAX_PHOTOS} та расм юбориш мумкин.")
+        return
+    photos.append(message.photo[-1].file_id)
+    await state.update_data(photos=photos)
+    await message.answer(
+        f"✅ {len(photos)} та расм қабул қилинди. "
+        "Яна расм юборинг ёки «Тайёр» деб ёзинг."
+    )
+
+
+@dp.message(CarForm.photo, F.text)
+async def finish_photos(message: Message, state: FSMContext):
+    if message.text.strip().lower() not in ("тайёр", "tayyor"):
+        await message.answer("Расм юборинг ёки «Тайёр» деб ёзинг.")
+        return
+
+    data = await state.get_data()
+    photos = data.get("photos", [])
+    if not photos:
+        await message.answer("❗ Аввал камида битта расм юборинг.")
+        return
+
+    car_id = save_car(data, photos)
+    car = get_car(car_id)
+    caption = format_car(car)
+
+    try:
+        if len(photos) == 1:
+            sent = await bot.send_photo(
+                CHANNEL_ID, photos[0], caption=caption
+            )
+            channel_ids = [sent.message_id]
+        else:
+            media = [
+                InputMediaPhoto(
+                    media=photo,
+                    caption=caption if index == 0 else None
+                )
+                for index, photo in enumerate(photos)
+            ]
+            sent_group = await bot.send_media_group(CHANNEL_ID, media)
+            channel_ids = [item.message_id for item in sent_group]
+
+        # Медиа гуруҳга тугма қўшиб бўлмайди, шунинг учун алоҳида хабар.
+        button_message = await bot.send_message(
+            CHANNEL_ID,
+            f"🚘 {data['brand']} — эълон №{car_id}",
+            reply_markup=contact_keyboard(car_id)
+        )
+        channel_ids.append(button_message.message_id)
+        save_channel_ids(car_id, channel_ids)
+
+        await message.answer(
+            f"✅ Эълон каналга жойланди!\nЭълон рақами: {car_id}",
+            reply_markup=main_menu(True)
+        )
+    except Exception as error:
+        await message.answer(
+            f"❌ Каналга жойлашда хатолик:\n{error}\n\n"
+            "Бот канал администратори эканини ва пост юбориш ҳуқуқи "
+            "борлигини текширинг."
+        )
+    await state.clear()
+
+
+# ================= ХАРИДОРНИНГ АДМИНГА ХАБАРИ =================
+@dp.callback_query(F.data.startswith("contact:"))
+async def contact_from_car(callback: CallbackQuery, state: FSMContext):
+    try:
+        car_id = int(callback.data.split(":", 1)[1])
+    except (ValueError, IndexError):
+        await callback.answer("Эълон рақами нотўғри.", show_alert=True)
+        return
+
+    car = get_car(car_id)
+    if not car:
+        await callback.answer("Бу эълон топилмади.", show_alert=True)
+        return
+
+    await state.clear()
+    await state.update_data(car_id=car_id)
+    await state.set_state(ContactForm.message)
+    await callback.message.answer(
+        f"✉️ {car['brand']} бўйича администраторга хабарингизни ёзинг."
+    )
+    await callback.answer()
+
+
+@dp.message(F.text == "📞 Администраторга ёзиш")
+async def contact_admin_general(message: Message, state: FSMContext):
+    await state.clear()
+    await state.update_data(car_id=None)
+    await state.set_state(ContactForm.message)
+    await message.answer(
+        "✉️ Администраторга юбормоқчи бўлган хабарингизни ёзинг.\n"
+        "Масалан: Салом, машина ҳақида маълумот керак."
+    )
+
+
+@dp.message(ContactForm.message)
+async def send_buyer_message(message: Message, state: FSMContext):
+    user = message.from_user
+    if user is None:
+        await message.answer("Фойдаланувчи маълумотини аниқлаб бўлмади.")
+        return
+
+    data = await state.get_data()
+    car_id = data.get("car_id")
+    car = get_car(car_id) if car_id else None
+    username = f"@{user.username}" if user.username else "Username йўқ"
+
+    try:
+        # Харидор хабари аввал администраторга нусхаланади.
+        copied = await bot.copy_message(
+            chat_id=ADMIN_ID,
+            from_chat_id=message.chat.id,
+            message_id=message.message_id
+        )
+        # Администратор Reply қилиши учун алоҳида маълумот хабарини юборамиз.
+        header = await bot.send_message(
+            ADMIN_ID,
+            "📩 ЯНГИ ХАРИДОР МУРОЖААТИ\n\n"
+            f"👤 Исм: {user.full_name}\n"
+            f"🔗 Username: {username}\n"
+            f"🆔 Telegram ID: {user.id}\n"
+            + (f"🚘 Эълон: №{car_id} — {car['brand']}\n" if car else "")
+            + f"📨 Харидор хабари ID: {copied.message_id}\n"
+            "👇 Харидорга жавоб бериш учун УШБУ маълумот хабарига Reply қилинг."
+        )
+        save_admin_reply_link(header.message_id, user.id)
+        await message.answer(
+            "✅ Хабарингиз администраторга юборилди.",
+            reply_markup=main_menu(False)
+        )
+        print(f"BUYER MESSAGE OK: user_id={user.id}, admin_header={header.message_id}")
+    except Exception as error:
+        print(f"BUYER MESSAGE ERROR: user_id={user.id}: {type(error).__name__}: {error}")
+        await message.answer(
+            "❌ Хабарни администраторга юбориб бўлмади. "
+            "Администратор ботни очиб /start босганини текширинг.\n"
+            f"Хатолик: {error}"
+        )
+    finally:
+        await state.clear()
+
+
+# ================= АДМИННИНГ ХАРИДОРГА ЖАВОБИ =================
+@dp.message(F.from_user.id == ADMIN_ID, F.reply_to_message)
+async def admin_reply_to_buyer(message: Message):
+    user_id = get_admin_reply_user(message.reply_to_message.message_id)
+    if not user_id:
+        return
+
+    try:
+        await bot.copy_message(
+            chat_id=user_id,
+            from_chat_id=message.chat.id,
+            message_id=message.message_id
+        )
+        await message.answer("✅ Жавоб харидорга етказилди.")
+    except Exception as error:
+        print(f"ADMIN REPLY ERROR: user_id={user_id}: {type(error).__name__}: {error}")
+        await message.answer(
+            f"❌ Жавоб юборилмади: {error}\n"
+            "Харидор ботни блоклаган бўлиши ёки аввал /start босмаган бўлиши мумкин."
+        )
+
+
+# ================= МАШИНА ҚИДИРИШ =================
+@dp.message(F.text == "🔍 Машина қидириш")
+async def search_start(message: Message, state: FSMContext):
+    await state.clear()
+    await state.set_state(SearchForm.query)
+    await message.answer(
+        "🔎 Қидирув учун машина моделини, йилини ёки шаҳарни ёзинг.\n"
+        "Масалан: Cobalt, 2022 ёки Namangan."
+    )
+
+
+@dp.message(SearchForm.query)
+async def search_cars(message: Message, state: FSMContext):
+    query = message.text.strip()
+    with db() as conn:
+        rows = conn.execute("""
+            SELECT * FROM cars
+            WHERE brand LIKE ? OR year LIKE ? OR location LIKE ?
+               OR price LIKE ? OR color LIKE ?
+            ORDER BY id DESC LIMIT 15
+        """, tuple([f"%{query}%"] * 5)).fetchall()
+
+    await state.clear()
+    if not rows:
+        await message.answer("😔 Бу сўров бўйича машина топилмади.")
+        return
+
+    await message.answer(f"🔍 Топилди: {len(rows)} та эълон.")
+    for car in rows:
+        photos = json.loads(car["photos"] or "[]")
+        text = format_car(car)
+        keyboard = contact_keyboard(car["id"])
+        try:
+            if photos:
+                await bot.send_photo(
+                    message.chat.id, photos[0],
+                    caption=text, reply_markup=keyboard
+                )
+            else:
+                await message.answer(text, reply_markup=keyboard)
+        except Exception:
+            await message.answer(text, reply_markup=keyboard)
+
+
+@dp.message(F.text == "📢 Барча эълонлар")
+async def show_channel(message: Message):
+    await message.answer("📢 Барча эълонлар: https://t.me/UZ_GM_onlayn")
+
+
+# ================= АДМИН: ЭЪЛОНЛАР РЎЙХАТИ =================
+@dp.callback_query(F.data == "admin:editlist")
+async def admin_edit_list(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Рухсат йўқ.", show_alert=True)
+        return
+    cars = get_all_cars(20)
+    if not cars:
+        await callback.message.answer("Ҳозирча эълонлар йўқ.")
+    for car in cars:
+        await callback.message.answer(
+            f"✏️ Эълон №{car['id']} — {car['brand']} | "
+            f"{car['year']} | {car['price']}",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(
+                    text="Таҳрирлаш",
+                    callback_data=f"edit:{car['id']}"
+                )]
+            ])
+        )
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("edit:"))
+async def choose_edit_field(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Рухсат йўқ.", show_alert=True)
+        return
+    car_id = int(callback.data.split(":")[1])
+    car = get_car(car_id)
+    if not car:
+        await callback.answer("Эълон топилмади.", show_alert=True)
+        return
+
+    fields = [
+        ("brand", "Модель"), ("position", "Позиция"),
+        ("paint", "Краска"), ("color", "Ранг"),
+        ("year", "Йил"), ("mileage", "Пробег"),
+        ("fuel", "Ёқилғи"), ("price", "Нарх"),
+        ("phone", "Телефон"), ("location", "Манзил")
+    ]
+    buttons = [
+        [InlineKeyboardButton(
+            text=label, callback_data=f"editfield:{car_id}:{field}"
+        )]
+        for field, label in fields
+    ]
+    await callback.message.answer(
+        f"Эълон №{car_id}. Қайси маълумотни ўзгартирасиз?",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("editfield:"))
+async def edit_field_prompt(callback: CallbackQuery, state: FSMContext):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Рухсат йўқ.", show_alert=True)
+        return
+    _, car_id, field = callback.data.split(":")
+    await state.clear()
+    await state.update_data(edit_car_id=int(car_id), edit_field=field)
+    await state.set_state(EditForm.value)
+    await callback.message.answer("Янги қийматни ёзинг:")
+    await callback.answer()
+
+
+@dp.message(EditForm.value)
+async def save_edited_field(message: Message, state: FSMContext):
+    data = await state.get_data()
+    car_id = data["edit_car_id"]
+    field = data["edit_field"]
+    update_car_field(car_id, field, message.text)
+    car = get_car(car_id)
+
+    # Каналдаги эски постлар ўчирилиб, янгиси жойланади.
+    try:
+        old_ids = json.loads(car["channel_ids"] or "[]")
+        for msg_id in old_ids:
+            try:
+                await bot.delete_message(CHANNEL_ID, msg_id)
+            except Exception:
+                pass
+
+        photos = json.loads(car["photos"] or "[]")
+        caption = format_car(car)
+        if len(photos) == 1:
+            sent = await bot.send_photo(CHANNEL_ID, photos[0], caption=caption)
+            new_ids = [sent.message_id]
+        elif photos:
+            media = [
+                InputMediaPhoto(
+                    media=p, caption=caption if i == 0 else None
+                ) for i, p in enumerate(photos)
+            ]
+            sent_group = await bot.send_media_group(CHANNEL_ID, media)
+            new_ids = [m.message_id for m in sent_group]
+        else:
+            sent = await bot.send_message(CHANNEL_ID, caption)
+            new_ids = [sent.message_id]
+
+        button = await bot.send_message(
+            CHANNEL_ID,
+            f"🚘 {car['brand']} — эълон №{car_id}",
+            reply_markup=contact_keyboard(car_id)
+        )
+        new_ids.append(button.message_id)
+        save_channel_ids(car_id, new_ids)
+        await message.answer(f"✅ Эълон №{car_id} таҳрирланди ва канал янгиланди.")
+    except Exception as error:
+        await message.answer(
+            f"Маълумот базага сақланди, лекин канални янгилашда хатолик: {error}"
+        )
+    await state.clear()
+
+
+# ================= АДМИН: ЭЪЛОН ЎЧИРИШ =================
+@dp.callback_query(F.data == "admin:deletelist")
+async def admin_delete_list(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Рухсат йўқ.", show_alert=True)
+        return
+    cars = get_all_cars(20)
+    if not cars:
+        await callback.message.answer("Ўчириш учун эълон йўқ.")
+    for car in cars:
+        await callback.message.answer(
+            f"🗑 Эълон №{car['id']} — {car['brand']} | "
+            f"{car['year']} | {car['price']}",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(
+                    text="❌ Ўчириш",
+                    callback_data=f"delete:{car['id']}"
+                )]
+            ])
+        )
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("delete:"))
+async def delete_car(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Рухсат йўқ.", show_alert=True)
+        return
+    car_id = int(callback.data.split(":")[1])
+    car = get_car(car_id)
+    if not car:
+        await callback.answer("Эълон топилмади.", show_alert=True)
+        return
+
+    channel_ids = json.loads(car["channel_ids"] or "[]")
+    errors = []
+    for msg_id in channel_ids:
+        try:
+            await bot.delete_message(CHANNEL_ID, msg_id)
+        except Exception as error:
+            errors.append(str(error))
+
+    delete_car_db(car_id)
+    await callback.message.edit_text(
+        f"✅ Эълон №{car_id} база маълумотидан ўчирилди."
+    )
+    if errors:
+        await callback.message.answer(
+            "⚠️ Каналдаги айрим хабарларни ўчириш имкони бўлмади. "
+            "Ботга канал постларини ўчириш ҳуқуқини беринг."
+        )
+    await callback.answer()
+
+
+# ================= СТАТИСТИКА =================
+@dp.callback_query(F.data == "admin:stats")
+async def admin_stats(callback: CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Рухсат йўқ.", show_alert=True)
+        return
+    with db() as conn:
+        total = conn.execute("SELECT COUNT(*) FROM cars").fetchone()[0]
+        today = datetime.now().strftime("%Y-%m-%d")
+        today_count = conn.execute(
+            "SELECT COUNT(*) FROM cars WHERE created_at LIKE ?",
+            (today + "%",)
+        ).fetchone()[0]
+
+    await callback.message.answer(
+        "📊 AVTOON СТАТИСТИКАСИ\n\n"
+        f"🚘 Жами эълонлар: {total}\n"
+        f"📅 Бугун қўшилган: {today_count}"
+    )
+    await callback.answer()
+
+
+# ================= ИШГА ТУШИРИШ =================
+async def main():
+    if TOKEN == "BOTFATHER_TOKENNI_SHU_YERGA_QOYING":
+        raise RuntimeError("TOKEN ўзгартирилмаган. BotFather токенини кодга киритинг.")
+
+    init_db()
+    print("AVTOON UZ BOT ISHLADI!")
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
