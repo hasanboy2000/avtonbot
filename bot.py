@@ -1,10 +1,12 @@
 import asyncio
 import json
+import os
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime
 
 from aiogram import Bot, Dispatcher, F
-from aiogram.filters import CommandStart, Command
+from aiogram.filters import CommandStart, Command, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
@@ -14,10 +16,13 @@ from aiogram.types import (
 )
 
 # ================= НАСТРОЙКАЛАР =================
-TOKEN = "9276246996:AAHzykJEj12SOx9q6LvgtLcAB-dG0crhz9w"
+TOKEN = os.getenv("BOT_TOKEN")
+if not TOKEN:
+    raise RuntimeError("BOT_TOKEN муҳит ўзгарувчиси белгиланмаган.")
+
 ADMIN_ID = 1213760743
 CHANNEL_ID = "@UZ_GM_onlayn"
-DB_NAME = "avtoon.db"
+DB_NAME = os.getenv("DB_PATH", "avtoon.db")
 MAX_PHOTOS = 10
 
 bot = Bot(token=TOKEN)
@@ -25,10 +30,15 @@ dp = Dispatcher(storage=MemoryStorage())
 
 
 # ================= МАЪЛУМОТЛАР БАЗАСИ =================
+@contextmanager
 def db():
     conn = sqlite3.connect(DB_NAME)
     conn.row_factory = sqlite3.Row
-    return conn
+    try:
+        with conn:
+            yield conn
+    finally:
+        conn.close()
 
 
 def init_db():
@@ -57,6 +67,29 @@ def init_db():
                 user_id INTEGER NOT NULL
             )
         """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS buyer_conversations (
+                user_id INTEGER PRIMARY KEY
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS bot_migrations (
+                name TEXT PRIMARY KEY
+            )
+        """)
+        migrated = conn.execute(
+            "SELECT 1 FROM bot_migrations WHERE name = ?",
+            ("buyer_conversations_v1",)
+        ).fetchone()
+        if not migrated:
+            conn.execute("""
+                INSERT OR IGNORE INTO buyer_conversations (user_id)
+                SELECT DISTINCT user_id FROM admin_replies
+            """)
+            conn.execute(
+                "INSERT INTO bot_migrations (name) VALUES (?)",
+                ("buyer_conversations_v1",)
+            )
 
 
 def get_car(car_id):
@@ -151,6 +184,29 @@ def get_admin_reply_user(message_id):
         return row["user_id"] if row else None
 
 
+def save_buyer_conversation(user_id):
+    with db() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO buyer_conversations (user_id) VALUES (?)",
+            (user_id,)
+        )
+
+
+def has_buyer_conversation(user_id):
+    with db() as conn:
+        return conn.execute(
+            "SELECT 1 FROM buyer_conversations WHERE user_id = ?",
+            (user_id,)
+        ).fetchone() is not None
+
+
+def delete_buyer_conversation(user_id):
+    with db() as conn:
+        conn.execute(
+            "DELETE FROM buyer_conversations WHERE user_id = ?", (user_id,)
+        )
+
+
 # ================= ҲОЛАТЛАР =================
 class CarForm(StatesGroup):
     brand = State()
@@ -222,6 +278,7 @@ async def start(message: Message, state: FSMContext):
 @dp.message(Command("cancel"))
 async def cancel(message: Message, state: FSMContext):
     await state.clear()
+    delete_buyer_conversation(message.from_user.id)
     await message.answer("❎ Амал бекор қилинди.", reply_markup=main_menu(
         message.from_user.id == ADMIN_ID
     ))
@@ -433,16 +490,21 @@ async def send_buyer_message(message: Message, state: FSMContext):
     data = await state.get_data()
     car_id = data.get("car_id")
     car = get_car(car_id) if car_id else None
-    username = f"@{user.username}" if user.username else "Username йўқ"
 
     try:
-        # Харидор хабари аввал администраторга нусхаланади.
+        await forward_buyer_message(message, user, car_id, car)
+    finally:
+        await state.clear()
+
+
+async def forward_buyer_message(message: Message, user, car_id=None, car=None):
+    username = f"@{user.username}" if user.username else "Username йўқ"
+    try:
         copied = await bot.copy_message(
             chat_id=ADMIN_ID,
             from_chat_id=message.chat.id,
             message_id=message.message_id
         )
-        # Администратор Reply қилиши учун алоҳида маълумот хабарини юборамиз.
         header = await bot.send_message(
             ADMIN_ID,
             "📩 ЯНГИ ХАРИДОР МУРОЖААТИ\n\n"
@@ -454,8 +516,10 @@ async def send_buyer_message(message: Message, state: FSMContext):
             "👇 Харидорга жавоб бериш учун УШБУ маълумот хабарига Reply қилинг."
         )
         save_admin_reply_link(header.message_id, user.id)
+        save_buyer_conversation(user.id)
         await message.answer(
-            "✅ Хабарингиз администраторга юборилди.",
+            "✅ Хабарингиз администраторга юборилди. Жавоб олиш учун шу ерда "
+            "ёзишни давом эттиринг. Суҳбатни тугатиш учун /cancel ни юборинг.",
             reply_markup=main_menu(False)
         )
         print(f"BUYER MESSAGE OK: user_id={user.id}, admin_header={header.message_id}")
@@ -466,8 +530,6 @@ async def send_buyer_message(message: Message, state: FSMContext):
             "Администратор ботни очиб /start босганини текширинг.\n"
             f"Хатолик: {error}"
         )
-    finally:
-        await state.clear()
 
 
 # ================= АДМИННИНГ ХАРИДОРГА ЖАВОБИ =================
@@ -733,11 +795,15 @@ async def admin_stats(callback: CallbackQuery):
     await callback.answer()
 
 
+@dp.message(StateFilter(None), F.chat.type == "private", F.from_user.id != ADMIN_ID)
+async def continue_buyer_conversation(message: Message):
+    user = message.from_user
+    if user is not None and has_buyer_conversation(user.id):
+        await forward_buyer_message(message, user)
+
+
 # ================= ИШГА ТУШИРИШ =================
 async def main():
-    if TOKEN == "BOTFATHER_TOKENNI_SHU_YERGA_QOYING":
-        raise RuntimeError("TOKEN ўзгартирилмаган. BotFather токенини кодга киритинг.")
-
     init_db()
     print("AVTOON UZ BOT ISHLADI!")
     await dp.start_polling(bot)
