@@ -671,6 +671,30 @@ def seller_broadcast_keyboard(car_id):
     ])
 
 
+MENU_ACTIONS = {
+    "🔍 Машина қидириш",
+    "📢 Барча эълонлар",
+    "📞 Администраторга ёзиш",
+    "🚘 Машина сотиш",
+    "📋 Менинг эълонларим",
+    "⚙️ Администратор панели"
+}
+
+
+@dp.message(F.text.in_(MENU_ACTIONS))
+async def route_menu_action(message: Message, state: FSMContext):
+    await state.clear()
+    handlers = {
+        "🔍 Машина қидириш": search_start,
+        "📢 Барча эълонлар": show_channel,
+        "📞 Администраторга ёзиш": contact_admin_general,
+        "🚘 Машина сотиш": start_seller_listing,
+        "📋 Менинг эълонларим": show_seller_listings,
+        "⚙️ Администратор панели": open_admin_panel
+    }
+    await handlers[message.text](message, state)
+
+
 # ================= УМУМИЙ БУЙРУҚЛАР =================
 @dp.message(CommandStart())
 async def start(message: Message, state: FSMContext):
@@ -740,10 +764,11 @@ async def open_admin_panel(message: Message, state: FSMContext):
 
 
 @dp.callback_query(F.data == "admin:pending")
-async def admin_pending_list(callback: CallbackQuery):
+async def admin_pending_list(callback: CallbackQuery, state: FSMContext):
     if callback.from_user.id != ADMIN_ID:
         await callback.answer("Рухсат йўқ.", show_alert=True)
         return
+    await state.clear()
 
     cars = get_pending_cars()
     if not cars:
@@ -775,10 +800,11 @@ async def admin_pending_list(callback: CallbackQuery):
 
 
 @dp.callback_query(F.data == "admin:channels")
-async def admin_manage_channels(callback: CallbackQuery):
+async def admin_manage_channels(callback: CallbackQuery, state: FSMContext):
     if callback.from_user.id != ADMIN_ID:
         await callback.answer("Рухсат йўқ.", show_alert=True)
         return
+    await state.clear()
     channels = get_channels()
     text = "📣 Каналлар рўйхати:"
     if channels:
@@ -994,10 +1020,11 @@ async def cancel_channel_add(callback: CallbackQuery, state: FSMContext):
 
 
 @dp.callback_query(F.data.startswith("admin:channel:remove:"))
-async def admin_remove_channel(callback: CallbackQuery):
+async def admin_remove_channel(callback: CallbackQuery, state: FSMContext):
     if callback.from_user.id != ADMIN_ID:
         await callback.answer("Рухсат йўқ.", show_alert=True)
         return
+    await state.clear()
     channel_id = callback.data.rsplit(":", 1)[1]
     remove_channel(channel_id)
     channels = get_channels()
@@ -1094,6 +1121,7 @@ async def check_seller_subscriptions(
     callback: CallbackQuery, state: FSMContext
 ):
     await callback.answer("Обуна текшириляпти...")
+    await state.clear()
     user_id = callback.from_user.id
     channels = get_channels()
     if not channels:
@@ -1496,10 +1524,11 @@ async def forward_buyer_message(message: Message, user, car_id=None, car=None):
 
 
 @dp.callback_query(F.data == "admin:buyers")
-async def admin_buyer_list(callback: CallbackQuery):
+async def admin_buyer_list(callback: CallbackQuery, state: FSMContext):
     if callback.from_user.id != ADMIN_ID:
         await callback.answer("Рухсат йўқ.", show_alert=True)
         return
+    await state.clear()
 
     buyers = get_buyer_conversations()
     inquiries = get_recent_buyer_inquiries()
@@ -1705,10 +1734,13 @@ async def show_channel(message: Message, state: FSMContext):
 
 
 @dp.callback_query(F.data.startswith("seller:approve:"))
-async def approve_seller_listing(callback: CallbackQuery):
+async def approve_seller_listing(
+    callback: CallbackQuery, state: FSMContext
+):
     if callback.from_user.id != ADMIN_ID:
         await callback.answer("Рухсат йўқ.", show_alert=True)
         return
+    await state.clear()
     try:
         car_id = int(callback.data.rsplit(":", 1)[1])
     except (ValueError, IndexError):
@@ -1737,10 +1769,13 @@ async def approve_seller_listing(callback: CallbackQuery):
 
 
 @dp.callback_query(F.data.startswith("seller:publish:"))
-async def publish_seller_listing(callback: CallbackQuery):
+async def publish_seller_listing(
+    callback: CallbackQuery, state: FSMContext
+):
     if callback.from_user.id != ADMIN_ID:
         await callback.answer("Рухсат йўқ.", show_alert=True)
         return
+    await state.clear()
     try:
         car_id = int(callback.data.rsplit(":", 1)[1])
     except (ValueError, IndexError):
@@ -1787,10 +1822,13 @@ async def publish_seller_listing(callback: CallbackQuery):
 
 
 @dp.callback_query(F.data.startswith("seller:cancelpublish:"))
-async def cancel_seller_broadcast(callback: CallbackQuery):
+async def cancel_seller_broadcast(
+    callback: CallbackQuery, state: FSMContext
+):
     if callback.from_user.id != ADMIN_ID:
         await callback.answer("Рухсат йўқ.", show_alert=True)
         return
+    await state.clear()
     try:
         car_id = int(callback.data.rsplit(":", 1)[1])
     except (ValueError, IndexError):
@@ -1807,10 +1845,13 @@ async def cancel_seller_broadcast(callback: CallbackQuery):
 
 
 @dp.callback_query(F.data.startswith("seller:reject:"))
-async def reject_seller_listing(callback: CallbackQuery):
+async def reject_seller_listing(
+    callback: CallbackQuery, state: FSMContext
+):
     if callback.from_user.id != ADMIN_ID:
         await callback.answer("Рухсат йўқ.", show_alert=True)
         return
+    await state.clear()
     try:
         car_id = int(callback.data.rsplit(":", 1)[1])
     except (ValueError, IndexError):
@@ -1840,10 +1881,11 @@ async def reject_seller_listing(callback: CallbackQuery):
 
 # ================= АДМИН: ЭЪЛОНЛАР РЎЙХАТИ =================
 @dp.callback_query(F.data == "admin:editlist")
-async def admin_edit_list(callback: CallbackQuery):
+async def admin_edit_list(callback: CallbackQuery, state: FSMContext):
     if callback.from_user.id != ADMIN_ID:
         await callback.answer("Рухсат йўқ.", show_alert=True)
         return
+    await state.clear()
     cars = get_all_cars(20)
     if not cars:
         await callback.message.answer("Ҳозирча эълонлар йўқ.")
@@ -1867,10 +1909,11 @@ async def admin_edit_list(callback: CallbackQuery):
 
 
 @dp.callback_query(F.data.startswith("edit:"))
-async def choose_edit_field(callback: CallbackQuery):
+async def choose_edit_field(callback: CallbackQuery, state: FSMContext):
     if callback.from_user.id != ADMIN_ID:
         await callback.answer("Рухсат йўқ.", show_alert=True)
         return
+    await state.clear()
     car_id = int(callback.data.split(":")[1])
     car = get_car(car_id)
     if not car:
@@ -1965,10 +2008,11 @@ async def save_edited_field(message: Message, state: FSMContext):
 
 # ================= АДМИН: ЭЪЛОН ЎЧИРИШ =================
 @dp.callback_query(F.data == "admin:deletelist")
-async def admin_delete_list(callback: CallbackQuery):
+async def admin_delete_list(callback: CallbackQuery, state: FSMContext):
     if callback.from_user.id != ADMIN_ID:
         await callback.answer("Рухсат йўқ.", show_alert=True)
         return
+    await state.clear()
     cars = get_all_cars(20)
     if not cars:
         await callback.message.answer("Ўчириш учун эълон йўқ.")
@@ -1992,10 +2036,11 @@ async def admin_delete_list(callback: CallbackQuery):
 
 
 @dp.callback_query(F.data.startswith("delete:"))
-async def delete_car(callback: CallbackQuery):
+async def delete_car(callback: CallbackQuery, state: FSMContext):
     if callback.from_user.id != ADMIN_ID:
         await callback.answer("Рухсат йўқ.", show_alert=True)
         return
+    await state.clear()
     car_id = int(callback.data.split(":")[1])
     car = get_car(car_id)
     if not car:
@@ -2017,10 +2062,11 @@ async def delete_car(callback: CallbackQuery):
 
 # ================= СТАТИСТИКА =================
 @dp.callback_query(F.data == "admin:stats")
-async def admin_stats(callback: CallbackQuery):
+async def admin_stats(callback: CallbackQuery, state: FSMContext):
     if callback.from_user.id != ADMIN_ID:
         await callback.answer("Рухсат йўқ.", show_alert=True)
         return
+    await state.clear()
     with db() as conn:
         total = conn.execute(
             "SELECT COUNT(*) FROM cars WHERE status = 'published'"
