@@ -903,12 +903,23 @@ def main_menu(is_admin=False):
     else:
         rows = [
             [KeyboardButton(text="🔍 Машина қидириш")],
-            [KeyboardButton(text="📢 Барча эълонлар")],
-            [KeyboardButton(text="📞 Администраторга ёзиш")],
+            [
+                KeyboardButton(text="📢 Барча эълонлар"),
+                KeyboardButton(text="📋 Менинг эълонларим")
+            ],
             [KeyboardButton(text="🚘 Машина сотиш")],
-            [KeyboardButton(text="📋 Менинг эълонларим")]
+            [KeyboardButton(text="📞 Администраторга ёзиш")]
         ]
     return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
+
+
+def contact_prompt_keyboard():
+    return ReplyKeyboardMarkup(
+        keyboard=[[
+            KeyboardButton(text="↩️ Орқага қайтиш")
+        ]],
+        resize_keyboard=True
+    )
 
 
 def admin_menu():
@@ -2395,7 +2406,8 @@ async def contact_from_car(callback: CallbackQuery, state: FSMContext):
     await state.update_data(car_id=car_id)
     await state.set_state(ContactForm.message)
     await callback.message.answer(
-        f"✉️ {car['brand']} бўйича администраторга хабарингизни ёзинг."
+        f"✉️ {car['brand']} бўйича администраторга хабарингизни ёзинг.",
+        reply_markup=contact_prompt_keyboard()
     )
     await callback.answer()
 
@@ -2410,7 +2422,17 @@ async def contact_admin_general(message: Message, state: FSMContext):
     await state.set_state(ContactForm.message)
     await message.answer(
         "✉️ Администраторга юбормоқчи бўлган хабарингизни ёзинг.\n"
-        "Масалан: Салом, машина ҳақида маълумот керак."
+        "Масалан: Салом, машина ҳақида маълумот керак.",
+        reply_markup=contact_prompt_keyboard()
+    )
+
+
+@dp.message(ContactForm.message, F.text == "↩️ Орқага қайтиш")
+async def leave_contact_form(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer(
+        "↩️ Асосий менюга қайтдингиз.",
+        reply_markup=main_menu(is_admin(message.from_user.id))
     )
 
 
