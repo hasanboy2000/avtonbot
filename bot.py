@@ -22,7 +22,9 @@ if not TOKEN:
 
 ADMIN_ID = 1213760743
 CHANNEL_ID = "@UZ_GM_onlayn"
-DB_NAME = os.getenv("DB_PATH", "avtoon.db")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DB_PATH = os.getenv("DB_PATH", "avtoon.db")
+DB_NAME = DB_PATH if os.path.isabs(DB_PATH) else os.path.join(BASE_DIR, DB_PATH)
 MAX_PHOTOS = 10
 
 bot = Bot(token=TOKEN)
@@ -284,11 +286,21 @@ async def cancel(message: Message, state: FSMContext):
     ))
 
 
+@dp.message(Command("admin"))
+async def admin_command(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        await message.answer("⛔ Администратор панелига рухсат йўқ.")
+        return
+    await state.clear()
+    await message.answer("⚙️ Администратор панели:", reply_markup=admin_menu())
+
+
 # ================= ЭЪЛОН ҚЎШИШ =================
 @dp.message(F.text == "⚙️ Администратор панели")
-async def open_admin_panel(message: Message):
+async def open_admin_panel(message: Message, state: FSMContext):
     if message.from_user.id != ADMIN_ID:
         return
+    await state.clear()
     await message.answer("⚙️ Администратор панели:", reply_markup=admin_menu())
 
 
@@ -565,7 +577,17 @@ async def search_start(message: Message, state: FSMContext):
     )
 
 
-@dp.message(SearchForm.query)
+@dp.message(
+    SearchForm.query,
+    F.text,
+    ~F.text.startswith("/"),
+    ~F.text.in_({
+        "🔍 Машина қидириш",
+        "📢 Барча эълонлар",
+        "📞 Администраторга ёзиш",
+        "⚙️ Администратор панели",
+    }),
+)
 async def search_cars(message: Message, state: FSMContext):
     query = message.text.strip()
     with db() as conn:
@@ -578,7 +600,17 @@ async def search_cars(message: Message, state: FSMContext):
 
     await state.clear()
     if not rows:
-        await message.answer("😔 Бу сўров бўйича машина топилмади.")
+        with db() as conn:
+            has_cars = conn.execute(
+                "SELECT 1 FROM cars LIMIT 1"
+            ).fetchone() is not None
+        if has_cars:
+            await message.answer("😔 Бу сўров бўйича машина топилмади.")
+        else:
+            await message.answer(
+                "😔 Ҳозирча эълонлар базада йўқ. "
+                "Администратор янги эълон қўшгандан кейин қидирув ишлайди."
+            )
         return
 
     await message.answer(f"🔍 Топилди: {len(rows)} та эълон.")
@@ -599,7 +631,8 @@ async def search_cars(message: Message, state: FSMContext):
 
 
 @dp.message(F.text == "📢 Барча эълонлар")
-async def show_channel(message: Message):
+async def show_channel(message: Message, state: FSMContext):
+    await state.clear()
     await message.answer("📢 Барча эълонлар: https://t.me/UZ_GM_onlayn")
 
 
