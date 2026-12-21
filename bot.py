@@ -1478,12 +1478,11 @@ async def admin_add_channel(callback: CallbackQuery, state: FSMContext):
     await state.set_state(ChannelForm.identifier)
     await callback.message.answer(
         "Обуначилар сонига чеклов йўқ.\n"
-        "Очиқ канал ҳаволасини (https://t.me/kanal) ёки ёпиқ канал "
-        "таклиф ҳаволасини (https://t.me/+...) юборинг.\n"
-        "ID ва @username қабул қилинмайди. Ёпиқ канал учун ботни "
-        "администратор қилинг ва каналдан бирор постни ботга forward "
-        "қилинг. "
-        "Бот канал администратори бўлиб, пост ёзиш ҳуқуқига эга бўлиши шарт.",
+        "Очиқ канал ёки гуруҳ ҳаволасини (https://t.me/kanal) ёки ёпиқ "
+        "канал/гуруҳ таклиф ҳаволасини (https://t.me/+...) юборинг.\n"
+        "ID ва @username қабул қилинмайди. Ёпиқ канал/гуруҳ учун ботни "
+        "администратор қилинг ва ундан бирор постни ботга forward қилинг. "
+        "Ботда хабар юбориш ҳуқуқи бўлиши шарт.",
         reply_markup=admin_back_keyboard()
     )
     await callback.answer()
@@ -1575,9 +1574,9 @@ async def prepare_channel_preview(
     message: Message, state: FSMContext, chat, invite_link, identifier
 ):
     chat_type = getattr(chat.type, "value", chat.type)
-    if chat_type != "channel":
+    if chat_type not in {"channel", "group", "supergroup"}:
         await message.answer(
-            "❌ Бу ҳавола очиқ Telegram каналига тегишли эмас."
+            "❌ Бу ҳавола Telegram канали ёки гуруҳига тегишли эмас."
         )
         return
 
@@ -1659,9 +1658,9 @@ async def save_private_channel_post(message: Message, state: FSMContext):
     origin_type = getattr(origin, "type", None)
     origin_type = getattr(origin_type, "value", origin_type)
     chat = getattr(origin, "chat", None)
-    if origin_type != "channel" or not chat:
+    if origin_type not in {"channel", "chat"} or not chat:
         await message.answer(
-            "❗ Ёпиқ каналдан бирор постни forward қилинг. "
+            "❗ Ёпиқ канал ёки гуруҳдан бирор постни forward қилинг. "
             "Матн ёки invite ҳаволасининг ўзи етарли эмас."
         )
         return
