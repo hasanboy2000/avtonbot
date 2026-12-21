@@ -1473,6 +1473,7 @@ async def admin_add_channel(callback: CallbackQuery, state: FSMContext):
     await state.clear()
     await state.set_state(ChannelForm.identifier)
     await callback.message.answer(
+        "Канал обуначилари сонига чеклов йўқ.\n"
         "Канал ҳаволасини (https://t.me/kanal ёки @kanal) юборинг.\n"
         "Ёпиқ канал учун -100... кўринишидаги ID'сини киритинг. "
         "Бот канал администратори бўлиб, пост ёзиш ҳуқуқига эга бўлиши шарт.",
