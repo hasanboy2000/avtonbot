@@ -1162,6 +1162,9 @@ async def route_menu_action(message: Message, state: FSMContext):
 # ================= УМУМИЙ БУЙРУҚЛАР =================
 @dp.message(CommandStart())
 async def start(message: Message, state: FSMContext):
+    if is_admin(message.from_user.id):
+        await send_admin_panel(message, state)
+        return
     await state.clear()
     await message.answer(
         "🚘 AVTOON UZ — автомобиль савдо ботига хуш келибсиз!\n\n"
@@ -1719,27 +1722,32 @@ async def confirm_channel(callback: CallbackQuery, state: FSMContext):
         await callback.message.edit_reply_markup(reply_markup=None)
         return
 
+    add_channel(channel_id, title, invite_link)
+    await state.clear()
+    notification_error = None
     try:
         await bot.send_message(
             channel_id,
             "✅ AVTOON UZ боти ушбу каналга уланди."
         )
     except Exception as error:
-        await callback.message.answer(
-            f"❌ Каналга уланиш хабарини юбориб бўлмади: {error}"
-        )
-        await callback.answer("Каналга хабар юборилмади.", show_alert=True)
-        return
+        notification_error = str(error)
 
-    add_channel(channel_id, title, invite_link)
-    await state.clear()
     channels = get_channels()
     await callback.message.edit_reply_markup(reply_markup=None)
+    confirmation = (
+        f"✅ {title} канали сақланди. Жами: {len(channels)} та канал."
+    )
+    if notification_error:
+        confirmation += (
+            "\n⚠️ Каналга уланиш хабари юборилмади: "
+            f"{notification_error}"
+        )
     await callback.message.answer(
-        f"✅ {title} канали уланди. Жами: {len(channels)} та канал.",
+        confirmation,
         reply_markup=channel_menu(channels)
     )
-    await callback.answer("Канал қўшилди.")
+    await callback.answer("Канал сақланди.")
 
 
 @dp.callback_query(F.data == "admin:channel:cancel")
