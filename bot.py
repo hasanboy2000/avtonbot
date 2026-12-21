@@ -1473,9 +1473,9 @@ async def admin_add_channel(callback: CallbackQuery, state: FSMContext):
     await state.clear()
     await state.set_state(ChannelForm.identifier)
     await callback.message.answer(
-        "Канал обуначилари сонига чеклов йўқ.\n"
-        "Канал ҳаволасини (https://t.me/kanal ёки @kanal) юборинг.\n"
-        "Ёпиқ канал учун -100... кўринишидаги ID'сини киритинг. "
+        "Обуначилар сонига чеклов йўқ.\n"
+        "Очиқ канал ҳаволасини юборинг (https://t.me/kanal).\n"
+        "ID, @username ва ёпиқ канал ҳаволалари қабул қилинмайди. "
         "Бот канал администратори бўлиб, пост ёзиш ҳуқуқига эга бўлиши шарт.",
         reply_markup=admin_back_keyboard()
     )
@@ -1484,10 +1484,10 @@ async def admin_add_channel(callback: CallbackQuery, state: FSMContext):
 
 def parse_channel_identifier(value):
     value = value.strip()
-    if value.startswith("@") and len(value) > 1:
-        return value, None
-    if value.startswith("-100") and value[1:].isdigit():
-        return int(value), None
+    if value.startswith("@") or (
+        value.startswith("-100") and value[1:].isdigit()
+    ):
+        return None, "Фақат очиқ канал ҳаволасини киритинг (https://t.me/kanal)."
 
     url = value if "://" in value else f"https://{value}"
     parsed = urlparse(url)
@@ -1500,13 +1500,13 @@ def parse_channel_identifier(value):
         return None, "Ҳаволада канал номи топилмади."
     if parts[0].startswith("+") or parts[0] == "joinchat":
         return None, (
-            "Ёпиқ канал invite ҳаволаси орқали аниқланмайди. "
-            "Аввал каналнинг -100... ID'сини киритинг."
+            "Ёпиқ канал invite ҳаволаси қабул қилинмайди. "
+            "Очиқ канал ҳаволасини киритинг."
         )
     if parts[0] == "s" and len(parts) > 1:
         parts.pop(0)
     if parts[0] == "c" and len(parts) > 1 and parts[1].isdigit():
-        return int(f"-100{parts[1]}"), None
+        return None, "Ёпиқ канал ҳаволаси қабул қилинмайди."
     if parts[0] in {"share", "iv"}:
         return None, "Бу Telegram ҳаволаси канал ҳаволаси эмас."
     return f"@{parts[0]}", None
@@ -1558,6 +1558,12 @@ async def save_channel(message: Message, state: FSMContext):
 
     try:
         chat = await bot.get_chat(chat_id)
+        chat_type = getattr(chat.type, "value", chat.type)
+        if chat_type != "channel":
+            await message.answer(
+                "❌ Бу ҳавола очиқ Telegram каналига тегишли эмас."
+            )
+            return
         bot_user = await bot.get_me()
         membership = await bot.get_chat_member(chat.id, bot_user.id)
         can_post = getattr(membership, "can_post_messages", True)
