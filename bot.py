@@ -23,6 +23,14 @@ if not TOKEN:
     raise RuntimeError("BOT_TOKEN муҳит ўзгарувчиси белгиланмаган.")
 
 ADMIN_ID = 1213760743
+SECONDARY_ADMIN_ID = 7765413677
+ADMIN_IDS = (ADMIN_ID, SECONDARY_ADMIN_ID)
+
+
+def is_admin(user_id):
+    return user_id in ADMIN_IDS
+
+
 CHANNEL_ID = "@UZ_GM_onlayn"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.getenv("DB_PATH", "avtoon.db")
@@ -51,6 +59,22 @@ except TokenValidationError as error:
         "@BotFather берган амалдаги токенга алмаштиринг."
     ) from error
 dp = Dispatcher(storage=MemoryStorage())
+
+
+async def notify_admins(text, reply_markup=None):
+    failures = []
+    for admin_id in ADMIN_IDS:
+        try:
+            await bot.send_message(
+                admin_id, text, reply_markup=reply_markup
+            )
+        except Exception as error:
+            failures.append((admin_id, error))
+            print(
+                f"ADMIN NOTIFICATION ERROR: admin_id={admin_id}: "
+                f"{type(error).__name__}: {error}"
+            )
+    return failures
 
 
 # ================= МАЪЛУМОТЛАР БАЗАСИ =================
@@ -182,6 +206,20 @@ def init_db():
                 user_id INTEGER NOT NULL
             )
         """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS admin_reply_links (
+                admin_user_id INTEGER NOT NULL,
+                admin_message_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                PRIMARY KEY (admin_user_id, admin_message_id)
+            )
+        """)
+        conn.execute(
+            "INSERT OR IGNORE INTO admin_reply_links "
+            "(admin_user_id, admin_message_id, user_id) "
+            "SELECT ?, admin_message_id, user_id FROM admin_replies",
+            (ADMIN_ID,)
+        )
         conn.execute("""
             CREATE TABLE IF NOT EXISTS buyer_conversations (
                 user_id INTEGER PRIMARY KEY,
@@ -595,19 +633,21 @@ def delete_car_db(car_id):
         conn.execute("DELETE FROM cars WHERE id = ?", (car_id,))
 
 
-def save_admin_reply_link(message_id, user_id):
+def save_admin_reply_link(message_id, user_id, admin_user_id):
     with db() as conn:
         conn.execute(
-            "INSERT OR REPLACE INTO admin_replies VALUES (?, ?)",
-            (message_id, user_id)
+            "INSERT OR REPLACE INTO admin_reply_links "
+            "(admin_user_id, admin_message_id, user_id) VALUES (?, ?, ?)",
+            (admin_user_id, message_id, user_id)
         )
 
 
-def get_admin_reply_user(message_id):
+def get_admin_reply_user(message_id, admin_user_id):
     with db() as conn:
         row = conn.execute(
-            "SELECT user_id FROM admin_replies WHERE admin_message_id = ?",
-            (message_id,)
+            "SELECT user_id FROM admin_reply_links "
+            "WHERE admin_message_id = ? AND admin_user_id = ?",
+            (message_id, admin_user_id)
         ).fetchone()
         return row["user_id"] if row else None
 
@@ -627,7 +667,7 @@ def save_buyer_conversation(user_id):
 
 
 def has_buyer_conversation(user_id):
-    if user_id == ADMIN_ID:
+    if is_admin(user_id):
         return False
     with db() as conn:
         return conn.execute(
@@ -639,18 +679,20 @@ def has_buyer_conversation(user_id):
 def get_buyer_conversations(limit=30):
     with db() as conn:
         return conn.execute(
-            "SELECT user_id FROM buyer_conversations WHERE user_id != ? "
+            "SELECT user_id FROM buyer_conversations "
+            "WHERE user_id NOT IN (?, ?) "
             "ORDER BY last_message_at DESC, rowid DESC LIMIT ?",
-            (ADMIN_ID, limit)
+            (*ADMIN_IDS, limit)
         ).fetchall()
 
 
 def get_latest_buyer_conversation():
     with db() as conn:
         return conn.execute(
-            "SELECT user_id FROM buyer_conversations WHERE user_id != ? "
+            "SELECT user_id FROM buyer_conversations "
+            "WHERE user_id NOT IN (?, ?) "
             "ORDER BY last_message_at DESC, rowid DESC LIMIT 1",
-            (ADMIN_ID,)
+            ADMIN_IDS
         ).fetchone()
 
 
@@ -1083,7 +1125,7 @@ MENU_ACTIONS = {
 @dp.message(F.text.in_(MENU_ACTIONS))
 async def route_menu_action(message: Message, state: FSMContext):
     if (
-        message.from_user.id == ADMIN_ID
+        is_admin(message.from_user.id)
         and message.text in {"📞 Администраторга ёзиш", "🚘 Машина сотиш"}
     ):
         await open_admin_panel(message, state)
@@ -1107,7 +1149,7 @@ async def start(message: Message, state: FSMContext):
     await message.answer(
         "🚘 AVTOON UZ — автомобиль савдо ботига хуш келибсиз!\n\n"
         "Машина қидиринг ёки администраторга мурожаат қилинг.",
-        reply_markup=main_menu(message.from_user.id == ADMIN_ID)
+        reply_markup=main_menu(is_admin(message.from_user.id))
     )
 
 
@@ -1123,7 +1165,7 @@ async def cancel(message: Message, state: FSMContext):
         delete_buyer_conversation(message.from_user.id)
     await state.clear()
     await message.answer("❎ Амал бекор қилинди.", reply_markup=main_menu(
-        message.from_user.id == ADMIN_ID
+        is_admin(message.from_user.id)
     ))
 
 
@@ -1146,13 +1188,13 @@ async def cancel_by_text(message: Message, state: FSMContext):
     await state.clear()
     await message.answer(
         "❎ Суҳбат тугатилди.",
-        reply_markup=main_menu(message.from_user.id == ADMIN_ID)
+        reply_markup=main_menu(is_admin(message.from_user.id))
     )
 
 
 @dp.message(Command("admin"))
 async def admin_command(message: Message, state: FSMContext):
-    if message.from_user.id != ADMIN_ID:
+    if not is_admin(message.from_user.id):
         await message.answer("⛔ Администратор панелига рухсат йўқ.")
         return
     await send_admin_panel(message, state)
@@ -1170,14 +1212,14 @@ async def send_admin_panel(message: Message, state: FSMContext):
 
 @dp.message(F.text == "⚙️ Администратор панели")
 async def open_admin_panel(message: Message, state: FSMContext):
-    if message.from_user.id != ADMIN_ID:
+    if not is_admin(message.from_user.id):
         return
     await send_admin_panel(message, state)
 
 
 @dp.callback_query(F.data == "admin:home")
 async def admin_home(callback: CallbackQuery, state: FSMContext):
-    if callback.from_user.id != ADMIN_ID:
+    if not is_admin(callback.from_user.id):
         await callback.answer("Рухсат йўқ.", show_alert=True)
         return
     await send_admin_panel(callback.message, state)
@@ -1186,7 +1228,7 @@ async def admin_home(callback: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(F.data == "admin:settings")
 async def admin_ad_settings(callback: CallbackQuery, state: FSMContext):
-    if callback.from_user.id != ADMIN_ID:
+    if not is_admin(callback.from_user.id):
         await callback.answer("Рухсат йўқ.", show_alert=True)
         return
     await state.clear()
@@ -1217,7 +1259,7 @@ async def admin_ad_settings(callback: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(F.data.startswith("admin:setting:"))
 async def admin_edit_setting(callback: CallbackQuery, state: FSMContext):
-    if callback.from_user.id != ADMIN_ID:
+    if not is_admin(callback.from_user.id):
         await callback.answer("Рухсат йўқ.", show_alert=True)
         return
     key = callback.data.rsplit(":", 1)[1]
@@ -1234,7 +1276,7 @@ async def admin_edit_setting(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
 
 
-@dp.message(AdminSettings.value, F.from_user.id == ADMIN_ID, F.text)
+@dp.message(AdminSettings.value, F.from_user.id.in_(ADMIN_IDS), F.text)
 async def save_admin_setting(message: Message, state: FSMContext):
     data = await state.get_data()
     key = data.get("setting_key")
@@ -1302,7 +1344,7 @@ async def save_admin_setting(message: Message, state: FSMContext):
 
 @dp.callback_query(F.data == "admin:pending")
 async def admin_pending_list(callback: CallbackQuery, state: FSMContext):
-    if callback.from_user.id != ADMIN_ID:
+    if not is_admin(callback.from_user.id):
         await callback.answer("Рухсат йўқ.", show_alert=True)
         return
     await state.clear()
@@ -1381,7 +1423,7 @@ async def admin_pending_list(callback: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(F.data == "admin:channels")
 async def admin_manage_channels(callback: CallbackQuery, state: FSMContext):
-    if callback.from_user.id != ADMIN_ID:
+    if not is_admin(callback.from_user.id):
         await callback.answer("Рухсат йўқ.", show_alert=True)
         return
     await state.clear()
@@ -1400,7 +1442,7 @@ async def admin_manage_channels(callback: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(F.data == "admin:channel:add")
 async def admin_add_channel(callback: CallbackQuery, state: FSMContext):
-    if callback.from_user.id != ADMIN_ID:
+    if not is_admin(callback.from_user.id):
         await callback.answer("Рухсат йўқ.", show_alert=True)
         return
     await state.clear()
@@ -1480,7 +1522,7 @@ async def show_channel_preview(message: Message, state: FSMContext, data):
     )
 
 
-@dp.message(ChannelForm.identifier, F.from_user.id == ADMIN_ID, F.text)
+@dp.message(ChannelForm.identifier, F.from_user.id.in_(ADMIN_IDS), F.text)
 async def save_channel(message: Message, state: FSMContext):
     identifier = message.text.strip()
     chat_id, parse_error = parse_channel_identifier(identifier)
@@ -1531,7 +1573,7 @@ async def save_channel(message: Message, state: FSMContext):
         )
 
 
-@dp.message(ChannelForm.invite_link, F.from_user.id == ADMIN_ID, F.text)
+@dp.message(ChannelForm.invite_link, F.from_user.id.in_(ADMIN_IDS), F.text)
 async def save_private_channel_invite(message: Message, state: FSMContext):
     invite_link = message.text.strip()
     url = invite_link if "://" in invite_link else f"https://{invite_link}"
@@ -1551,7 +1593,7 @@ async def save_private_channel_invite(message: Message, state: FSMContext):
 
 @dp.callback_query(F.data == "admin:channel:confirm")
 async def confirm_channel(callback: CallbackQuery, state: FSMContext):
-    if callback.from_user.id != ADMIN_ID:
+    if not is_admin(callback.from_user.id):
         await callback.answer("Рухсат йўқ.", show_alert=True)
         return
     data = await state.get_data()
@@ -1592,7 +1634,7 @@ async def confirm_channel(callback: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(F.data == "admin:channel:cancel")
 async def cancel_channel_add(callback: CallbackQuery, state: FSMContext):
-    if callback.from_user.id != ADMIN_ID:
+    if not is_admin(callback.from_user.id):
         await callback.answer("Рухсат йўқ.", show_alert=True)
         return
     await state.clear()
@@ -1606,7 +1648,7 @@ async def cancel_channel_add(callback: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(F.data.startswith("admin:channel:remove:"))
 async def admin_remove_channel(callback: CallbackQuery, state: FSMContext):
-    if callback.from_user.id != ADMIN_ID:
+    if not is_admin(callback.from_user.id):
         await callback.answer("Рухсат йўқ.", show_alert=True)
         return
     await state.clear()
@@ -1622,7 +1664,7 @@ async def admin_remove_channel(callback: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(F.data == "admin:add")
 async def admin_add_callback(callback: CallbackQuery, state: FSMContext):
-    if callback.from_user.id != ADMIN_ID:
+    if not is_admin(callback.from_user.id):
         await callback.answer("Рухсат йўқ.", show_alert=True)
         return
     await state.clear()
@@ -1742,7 +1784,7 @@ async def begin_seller_form(message: Message, state: FSMContext):
 
 @dp.message(F.text == "🚘 Машина сотиш")
 async def start_seller_listing(message: Message, state: FSMContext):
-    if message.from_user.id == ADMIN_ID:
+    if is_admin(message.from_user.id):
         await open_admin_panel(message, state)
         return
     channels = get_channels()
@@ -1750,7 +1792,7 @@ async def start_seller_listing(message: Message, state: FSMContext):
         await message.answer(
             "Ҳозирча эълон қабул қилинадиган каналлар белгиланмаган. "
             "Администраторга мурожаат қилинг.",
-            reply_markup=main_menu(message.from_user.id == ADMIN_ID)
+            reply_markup=main_menu(is_admin(message.from_user.id))
         )
         return
 
@@ -2031,36 +2073,59 @@ async def save_and_submit_car(
                 f"{package_label}\n{format_car(car)}"
             )
             photos = data.get("photos", [])
-            if len(photos) == 1:
-                await bot.send_photo(
-                    ADMIN_ID, photos[0], caption=seller_caption
-                )
-            else:
-                media = [
-                    InputMediaPhoto(
-                        media=photo,
-                        caption=seller_caption if index == 0 else None
+            delivery_failures = []
+            delivered = 0
+            for admin_id in ADMIN_IDS:
+                try:
+                    if len(photos) == 1:
+                        await bot.send_photo(
+                            admin_id, photos[0], caption=seller_caption
+                        )
+                    else:
+                        media = [
+                            InputMediaPhoto(
+                                media=photo,
+                                caption=seller_caption if index == 0 else None
+                            )
+                            for index, photo in enumerate(photos)
+                        ]
+                        await bot.send_media_group(admin_id, media)
+                    if receipt_message:
+                        await bot.copy_message(
+                            admin_id,
+                            from_chat_id=message.chat.id,
+                            message_id=receipt_message.message_id
+                        )
+                    await bot.send_message(
+                        admin_id,
+                        f"📥 Янги сотув эълони №{car_id}. "
+                        "Тўловни текшириб, тасдиқланг ёки рад этинг.",
+                        reply_markup=seller_review_keyboard(car_id)
                     )
-                    for index, photo in enumerate(photos)
-                ]
-                await bot.send_media_group(ADMIN_ID, media)
-            if receipt_message:
-                await bot.copy_message(
-                    ADMIN_ID,
-                    from_chat_id=message.chat.id,
-                    message_id=receipt_message.message_id
+                    delivered += 1
+                except Exception as error:
+                    delivery_failures.append((admin_id, error))
+                    print(
+                        f"SELLER ADMIN NOTICE ERROR: admin_id={admin_id}, "
+                        f"car_id={car_id}: {type(error).__name__}: {error}"
+                    )
+            if not delivered:
+                raise RuntimeError(
+                    "Эълон ҳеч бир администраторга етказилмади: "
+                    + "; ".join(
+                        f"{admin_id}: {error}"
+                        for admin_id, error in delivery_failures
+                    )
                 )
-            await bot.send_message(
-                ADMIN_ID,
-                f"📥 Янги сотув эълони №{car_id}. "
-                "Тўловни текшириб, тасдиқланг ёки рад этинг.",
-                reply_markup=seller_review_keyboard(car_id)
-            )
             await message.answer(
                 f"✅ Эълонингиз администраторга юборилди. "
                 f"Текширувдан кейин жойланади. Рақами: {car_id}",
-                reply_markup=main_menu(message.from_user.id == ADMIN_ID)
+                reply_markup=main_menu(is_admin(message.from_user.id))
             )
+            if delivery_failures:
+                await message.answer(
+                    "⚠️ Айрим администраторларга хабар етказилмади."
+                )
             await state.clear()
         else:
             await state.clear()
@@ -2071,7 +2136,7 @@ async def save_and_submit_car(
             f"❌ Эълонни юборишда хатолик:\n{error}\n\n"
             "Маълумот сақланган бўлиши мумкин; администратор панелидан "
             "эълон ҳолатини текширинг.",
-            reply_markup=main_menu(message.from_user.id == ADMIN_ID)
+            reply_markup=main_menu(is_admin(message.from_user.id))
         )
 
 
@@ -2107,7 +2172,7 @@ async def show_admin_broadcast_selector(
 async def admin_broadcast_action(
     callback: CallbackQuery, state: FSMContext
 ):
-    if callback.from_user.id != ADMIN_ID:
+    if not is_admin(callback.from_user.id):
         await callback.answer("Рухсат йўқ.", show_alert=True)
         return
     parts = callback.data.split(":", 4)
@@ -2268,7 +2333,7 @@ async def show_seller_listings(message: Message, state: FSMContext):
     if not cars:
         await message.answer(
             "📋 Сиз ҳали машина эълони юбормадингиз.",
-            reply_markup=main_menu(message.from_user.id == ADMIN_ID)
+            reply_markup=main_menu(is_admin(message.from_user.id))
         )
         return
 
@@ -2309,7 +2374,7 @@ async def show_seller_listings(message: Message, state: FSMContext):
 # ================= ХАРИДОРНИНГ АДМИНГА ХАБАРИ =================
 @dp.callback_query(F.data.startswith("contact:"))
 async def contact_from_car(callback: CallbackQuery, state: FSMContext):
-    if callback.from_user.id == ADMIN_ID:
+    if is_admin(callback.from_user.id):
         await callback.answer(
             "Сиз администраторсиз; бу тугма харидорлар учун.",
             show_alert=True
@@ -2337,7 +2402,7 @@ async def contact_from_car(callback: CallbackQuery, state: FSMContext):
 
 @dp.message(F.text == "📞 Администраторга ёзиш")
 async def contact_admin_general(message: Message, state: FSMContext):
-    if message.from_user.id == ADMIN_ID:
+    if is_admin(message.from_user.id):
         await open_admin_panel(message, state)
         return
     await state.clear()
@@ -2385,38 +2450,61 @@ async def forward_buyer_message(message: Message, user, car_id=None, car=None):
             f"{header}\n💬 Хабар:\n{message.caption}"
             if message.caption is not None else None
         )
-        if text_notification is not None and len(text_notification) <= 4096:
-            admin_message = await bot.send_message(
-                ADMIN_ID, text_notification
-            )
-            reply_message_ids = [admin_message.message_id]
-        elif (
-            caption_notification is not None
-            and len(caption_notification) <= 1024
-        ):
-            copied = await bot.copy_message(
-                chat_id=ADMIN_ID,
-                from_chat_id=message.chat.id,
-                message_id=message.message_id,
-                caption=caption_notification
-            )
-            reply_message_ids = [copied.message_id]
-        else:
-            copied = await bot.copy_message(
-                chat_id=ADMIN_ID,
-                from_chat_id=message.chat.id,
-                message_id=message.message_id
-            )
-            admin_header = await bot.send_message(
-                ADMIN_ID,
-                f"{header}\n📨 Харидор хабари ID: {copied.message_id}\n"
-                "👇 Харидорга жавоб бериш учун ушбу хабарга ёки "
-                "ундан юқоридаги кўчирилган хабарга Reply қилинг."
-            )
-            reply_message_ids = [copied.message_id, admin_header.message_id]
-        for reply_message_id in reply_message_ids:
-            save_admin_reply_link(reply_message_id, user.id)
+        reply_message_ids = []
+        delivery_failures = []
+        for admin_id in ADMIN_IDS:
+            try:
+                if text_notification is not None and len(text_notification) <= 4096:
+                    admin_message = await bot.send_message(
+                        admin_id, text_notification
+                    )
+                    admin_reply_ids = [admin_message.message_id]
+                elif (
+                    caption_notification is not None
+                    and len(caption_notification) <= 1024
+                ):
+                    copied = await bot.copy_message(
+                        chat_id=admin_id,
+                        from_chat_id=message.chat.id,
+                        message_id=message.message_id,
+                        caption=caption_notification
+                    )
+                    admin_reply_ids = [copied.message_id]
+                else:
+                    copied = await bot.copy_message(
+                        chat_id=admin_id,
+                        from_chat_id=message.chat.id,
+                        message_id=message.message_id
+                    )
+                    admin_header = await bot.send_message(
+                        admin_id,
+                        f"{header}\n📨 Харидор хабари ID: {copied.message_id}\n"
+                        "👇 Харидорга жавоб бериш учун ушбу хабарга ёки "
+                        "ундан юқоридаги кўчирилган хабарга Reply қилинг."
+                    )
+                    admin_reply_ids = [
+                        copied.message_id, admin_header.message_id
+                    ]
+                for reply_message_id in admin_reply_ids:
+                    save_admin_reply_link(
+                        reply_message_id, user.id, admin_id
+                    )
+                reply_message_ids.extend(admin_reply_ids)
+            except Exception as error:
+                delivery_failures.append((admin_id, error))
+                print(
+                    f"BUYER ADMIN DELIVERY ERROR: admin_id={admin_id}, "
+                    f"user_id={user.id}: {type(error).__name__}: {error}"
+                )
         save_buyer_conversation(user.id)
+        if not reply_message_ids:
+            raise RuntimeError(
+                "Хабар ҳеч бир администраторга етказилмади: "
+                + "; ".join(
+                    f"{admin_id}: {error}"
+                    for admin_id, error in delivery_failures
+                )
+            )
         inquiry_id = None
         if car and car["seller_user_id"]:
             inquiry_id = save_buyer_inquiry(car, user, message)
@@ -2444,8 +2532,12 @@ async def forward_buyer_message(message: Message, user, car_id=None, car=None):
             "рўйхатига юборилди. Жавоб олиш учун шу ерда ёзишни давом эттиринг.\n"
             "Суҳбатни тугатиш учун "
             "/cancel ёки «cancel» ёзинг.",
-            reply_markup=main_menu(message.from_user.id == ADMIN_ID)
+            reply_markup=main_menu(is_admin(message.from_user.id))
         )
+        if delivery_failures:
+            await message.answer(
+                "⚠️ Айрим администраторларга хабар етказилмади."
+            )
         print(
             f"BUYER MESSAGE OK: user_id={user.id}, "
             f"admin_message={reply_message_ids[0]}"
@@ -2461,7 +2553,7 @@ async def forward_buyer_message(message: Message, user, car_id=None, car=None):
 
 @dp.callback_query(F.data == "admin:buyers")
 async def admin_buyer_list(callback: CallbackQuery, state: FSMContext):
-    if callback.from_user.id != ADMIN_ID:
+    if not is_admin(callback.from_user.id):
         await callback.answer("Рухсат йўқ.", show_alert=True)
         return
     await state.clear()
@@ -2534,7 +2626,7 @@ async def admin_buyer_list(callback: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(F.data.startswith("admin:chat:"))
 async def admin_select_buyer(callback: CallbackQuery, state: FSMContext):
-    if callback.from_user.id != ADMIN_ID:
+    if not is_admin(callback.from_user.id):
         await callback.answer("Рухсат йўқ.", show_alert=True)
         return
     try:
@@ -2559,7 +2651,7 @@ async def admin_select_buyer(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
 
 
-@dp.message(AdminChat.message, F.from_user.id == ADMIN_ID)
+@dp.message(AdminChat.message, F.from_user.id.in_(ADMIN_IDS))
 async def admin_send_direct_message(message: Message, state: FSMContext):
     data = await state.get_data()
     user_id = data.get("admin_chat_user_id")
@@ -2577,7 +2669,9 @@ async def admin_send_direct_message(message: Message, state: FSMContext):
             from_chat_id=message.chat.id,
             message_id=message.message_id
         )
-        save_admin_reply_link(message.message_id, user_id)
+        save_admin_reply_link(
+            message.message_id, user_id, message.from_user.id
+        )
         await message.answer("✅ Хабар фойдаланувчига юборилди.")
     except Exception as error:
         print(
@@ -2591,9 +2685,11 @@ async def admin_send_direct_message(message: Message, state: FSMContext):
 
 
 # ================= АДМИННИНГ ХАРИДОРГА ЖАВОБИ =================
-@dp.message(F.from_user.id == ADMIN_ID, F.reply_to_message)
+@dp.message(F.from_user.id.in_(ADMIN_IDS), F.reply_to_message)
 async def admin_reply_to_buyer(message: Message):
-    user_id = get_admin_reply_user(message.reply_to_message.message_id)
+    user_id = get_admin_reply_user(
+        message.reply_to_message.message_id, message.from_user.id
+    )
     if not user_id:
         await message.answer(
             "❗ Харидорга жавоб бериш учун унинг ботга юборган хабарига "
@@ -2673,7 +2769,7 @@ async def search_cars(message: Message, state: FSMContext):
         text = format_car(car)
         keyboard = (
             admin_back_keyboard()
-            if message.from_user.id == ADMIN_ID
+            if is_admin(message.from_user.id)
             else contact_keyboard(car["id"])
         )
         try:
@@ -2691,7 +2787,7 @@ async def search_cars(message: Message, state: FSMContext):
 @dp.message(F.text == "📢 Барча эълонлар")
 async def show_channel(message: Message, state: FSMContext):
     await state.clear()
-    if message.from_user.id == ADMIN_ID:
+    if is_admin(message.from_user.id):
         await send_admin_catalog(message)
         return
 
@@ -2777,7 +2873,7 @@ async def send_admin_catalog(message: Message):
 
 @dp.callback_query(F.data == "admin:catalog")
 async def admin_catalog(callback: CallbackQuery, state: FSMContext):
-    if callback.from_user.id != ADMIN_ID:
+    if not is_admin(callback.from_user.id):
         await callback.answer("Рухсат йўқ.", show_alert=True)
         return
     await state.clear()
@@ -2789,7 +2885,7 @@ async def admin_catalog(callback: CallbackQuery, state: FSMContext):
 async def approve_seller_listing(
     callback: CallbackQuery, state: FSMContext
 ):
-    if callback.from_user.id != ADMIN_ID:
+    if not is_admin(callback.from_user.id):
         await callback.answer("Рухсат йўқ.", show_alert=True)
         return
     await state.clear()
@@ -2849,7 +2945,7 @@ async def approve_seller_listing(
 async def publish_seller_listing(
     callback: CallbackQuery, state: FSMContext
 ):
-    if callback.from_user.id != ADMIN_ID:
+    if not is_admin(callback.from_user.id):
         await callback.answer("Рухсат йўқ.", show_alert=True)
         return
     await state.clear()
@@ -2900,8 +2996,7 @@ async def publish_seller_listing(
     await callback.message.edit_reply_markup(reply_markup=None)
     if car["instagram_total"] > car["instagram_count"]:
         update_instagram_status(car_id, "awaiting_manual")
-        await bot.send_message(
-            ADMIN_ID,
+        await notify_admins(
             f"📸 Эълон №{car_id} ни Instagram’га қўлда жойланг, "
             "кейин тугмани босинг:",
             reply_markup=instagram_manual_keyboard(car_id)
@@ -2930,7 +3025,7 @@ async def publish_seller_listing(
 async def cancel_seller_broadcast(
     callback: CallbackQuery, state: FSMContext
 ):
-    if callback.from_user.id != ADMIN_ID:
+    if not is_admin(callback.from_user.id):
         await callback.answer("Рухсат йўқ.", show_alert=True)
         return
     await state.clear()
@@ -2953,7 +3048,7 @@ async def cancel_seller_broadcast(
 async def reject_seller_listing(
     callback: CallbackQuery, state: FSMContext
 ):
-    if callback.from_user.id != ADMIN_ID:
+    if not is_admin(callback.from_user.id):
         await callback.answer("Рухсат йўқ.", show_alert=True)
         return
     await state.clear()
@@ -2990,7 +3085,7 @@ async def reject_seller_listing(
 async def confirm_instagram_publication(
     callback: CallbackQuery, state: FSMContext
 ):
-    if callback.from_user.id != ADMIN_ID:
+    if not is_admin(callback.from_user.id):
         await callback.answer("Рухсат йўқ.", show_alert=True)
         return
     await state.clear()
@@ -3047,7 +3142,7 @@ async def confirm_instagram_publication(
 # ================= АДМИН: ЭЪЛОНЛАР РЎЙХАТИ =================
 @dp.callback_query(F.data == "admin:editlist")
 async def admin_edit_list(callback: CallbackQuery, state: FSMContext):
-    if callback.from_user.id != ADMIN_ID:
+    if not is_admin(callback.from_user.id):
         await callback.answer("Рухсат йўқ.", show_alert=True)
         return
     await state.clear()
@@ -3085,7 +3180,7 @@ async def admin_edit_list(callback: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(F.data.startswith("edit:"))
 async def choose_edit_field(callback: CallbackQuery, state: FSMContext):
-    if callback.from_user.id != ADMIN_ID:
+    if not is_admin(callback.from_user.id):
         await callback.answer("Рухсат йўқ.", show_alert=True)
         return
     await state.clear()
@@ -3119,7 +3214,7 @@ async def choose_edit_field(callback: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(F.data.startswith("editfield:"))
 async def edit_field_prompt(callback: CallbackQuery, state: FSMContext):
-    if callback.from_user.id != ADMIN_ID:
+    if not is_admin(callback.from_user.id):
         await callback.answer("Рухсат йўқ.", show_alert=True)
         return
     _, car_id, field = callback.data.split(":")
@@ -3211,8 +3306,7 @@ async def save_edited_field(message: Message, state: FSMContext):
             update_promotion_progress(car_id, 1, next_at)
             if car["instagram_total"] > 0:
                 update_instagram_status(car_id, "awaiting_manual")
-                await bot.send_message(
-                    ADMIN_ID,
+                await notify_admins(
                     f"📸 Эълон №{car_id} маълумоти янгиланди. "
                     "Instagram’даги постни ҳам қўлда янгиланг:",
                     reply_markup=instagram_manual_keyboard(car_id)
@@ -3228,7 +3322,7 @@ async def save_edited_field(message: Message, state: FSMContext):
 # ================= АДМИН: ЭЪЛОН ЎЧИРИШ =================
 @dp.callback_query(F.data == "admin:deletelist")
 async def admin_delete_list(callback: CallbackQuery, state: FSMContext):
-    if callback.from_user.id != ADMIN_ID:
+    if not is_admin(callback.from_user.id):
         await callback.answer("Рухсат йўқ.", show_alert=True)
         return
     await state.clear()
@@ -3262,7 +3356,7 @@ async def admin_delete_list(callback: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(F.data.startswith("delete:"))
 async def delete_car(callback: CallbackQuery, state: FSMContext):
-    if callback.from_user.id != ADMIN_ID:
+    if not is_admin(callback.from_user.id):
         await callback.answer("Рухсат йўқ.", show_alert=True)
         return
     await state.clear()
@@ -3288,7 +3382,7 @@ async def delete_car(callback: CallbackQuery, state: FSMContext):
 # ================= СТАТИСТИКА =================
 @dp.callback_query(F.data == "admin:stats")
 async def admin_stats(callback: CallbackQuery, state: FSMContext):
-    if callback.from_user.id != ADMIN_ID:
+    if not is_admin(callback.from_user.id):
         await callback.answer("Рухсат йўқ.", show_alert=True)
         return
     await state.clear()
@@ -3328,7 +3422,9 @@ async def admin_stats(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
 
 
-@dp.message(StateFilter(None), F.chat.type == "private", F.from_user.id != ADMIN_ID)
+@dp.message(
+    StateFilter(None), F.chat.type == "private", ~F.from_user.id.in_(ADMIN_IDS)
+)
 async def continue_buyer_conversation(message: Message):
     user = message.from_user
     if user is not None and has_buyer_conversation(user.id):
@@ -3350,8 +3446,7 @@ async def promotion_scheduler():
                     update_promotion_progress(
                         car["id"], car["promotion_count"], None
                     )
-                    await bot.send_message(
-                        ADMIN_ID,
+                    await notify_admins(
                         f"⚠️ Эълон №{car['id']} такрорий тарқатилмади: "
                         "танланган каналлар рўйхатда йўқ. Жадвал тўхтатилди."
                     )
@@ -3368,8 +3463,7 @@ async def promotion_scheduler():
                     update_promotion_progress(
                         car["id"], car["promotion_count"], retry_at
                     )
-                    await bot.send_message(
-                        ADMIN_ID,
+                    await notify_admins(
                         f"⚠️ Эълон №{car['id']} ни қайта тарқатишда хато; "
                         "15 дақиқадан кейин қайта уринилади:\n"
                         + "\n".join(
@@ -3407,8 +3501,7 @@ async def promotion_scheduler():
 
         for car in get_due_instagram_promotions():
             try:
-                await bot.send_message(
-                    ADMIN_ID,
+                await notify_admins(
                     f"📸 Эълон №{car['id']} ни Instagram’да "
                     f"{car['instagram_count'] + 1}/"
                     f"{car['instagram_total']}-нашр қилинг:",
