@@ -3,7 +3,7 @@ import json
 import os
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from urllib.parse import urlparse
 
 from aiogram import Bot, Dispatcher, F
@@ -27,7 +27,21 @@ CHANNEL_ID = "@UZ_GM_onlayn"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.getenv("DB_PATH", "avtoon.db")
 DB_NAME = DB_PATH if os.path.isabs(DB_PATH) else os.path.join(BASE_DIR, DB_PATH)
-MAX_PHOTOS = 10
+MAX_PHOTOS = 4
+DEFAULT_APP_SETTINGS = {
+    "subscriber_channel": CHANNEL_ID,
+    "paid_subscriber_threshold": "1000",
+    "telegram_page_url": "https://t.me/moshina_bozorim",
+    "instagram_page_url": "https://instagram.com/moshinabozorim",
+    "price_telegram_1": "100000",
+    "price_telegram_3": "250000",
+    "price_instagram_1": "100000",
+    "price_instagram_3": "250000",
+    "price_combo_1": "150000",
+    "price_combo_3": "400000",
+    "payment_card_number": "",
+    "payment_card_holder": ""
+}
 
 try:
     bot = Bot(token=TOKEN)
@@ -70,7 +84,20 @@ def init_db():
                 channel_ids TEXT,
                 created_at TEXT,
                 status TEXT NOT NULL DEFAULT 'published',
-                seller_user_id INTEGER
+                seller_user_id INTEGER,
+                ad_package TEXT,
+                payment_amount INTEGER NOT NULL DEFAULT 0,
+                payment_status TEXT NOT NULL DEFAULT 'not_required',
+                payment_receipt_file_id TEXT,
+                payment_receipt_type TEXT,
+                promotion_total INTEGER NOT NULL DEFAULT 1,
+                promotion_count INTEGER NOT NULL DEFAULT 0,
+                promotion_channel_ids TEXT NOT NULL DEFAULT '[]',
+                promotion_next_at TEXT,
+                instagram_total INTEGER NOT NULL DEFAULT 0,
+                instagram_count INTEGER NOT NULL DEFAULT 0,
+                instagram_next_at TEXT,
+                instagram_status TEXT NOT NULL DEFAULT 'not_required'
             )
         """)
         car_columns = {
@@ -83,6 +110,41 @@ def init_db():
             )
         if "seller_user_id" not in car_columns:
             conn.execute("ALTER TABLE cars ADD COLUMN seller_user_id INTEGER")
+        car_column_defaults = {
+            "ad_package": "TEXT",
+            "payment_amount": "INTEGER NOT NULL DEFAULT 0",
+            "payment_status": (
+                "TEXT NOT NULL DEFAULT 'not_required'"
+            ),
+            "payment_receipt_file_id": "TEXT",
+            "payment_receipt_type": "TEXT",
+            "promotion_total": "INTEGER NOT NULL DEFAULT 1",
+            "promotion_count": "INTEGER NOT NULL DEFAULT 0",
+            "promotion_channel_ids": "TEXT NOT NULL DEFAULT '[]'",
+            "promotion_next_at": "TEXT",
+            "instagram_total": "INTEGER NOT NULL DEFAULT 0",
+            "instagram_count": "INTEGER NOT NULL DEFAULT 0",
+            "instagram_next_at": "TEXT",
+            "instagram_status": (
+                "TEXT NOT NULL DEFAULT 'not_required'"
+            )
+        }
+        for column, definition in car_column_defaults.items():
+            if column not in car_columns:
+                conn.execute(
+                    f"ALTER TABLE cars ADD COLUMN {column} {definition}"
+                )
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+        """)
+        for key, value in DEFAULT_APP_SETTINGS.items():
+            conn.execute(
+                "INSERT OR IGNORE INTO app_settings (key, value) "
+                "VALUES (?, ?)", (key, value)
+            )
         conn.execute("""
             CREATE TABLE IF NOT EXISTS channels (
                 channel_id TEXT PRIMARY KEY,
@@ -105,6 +167,16 @@ def init_db():
             )
         """)
         conn.execute("""
+            CREATE TABLE IF NOT EXISTS promotion_posts (
+                car_id INTEGER NOT NULL,
+                occurrence INTEGER NOT NULL,
+                channel_id TEXT NOT NULL,
+                message_ids TEXT NOT NULL,
+                posted_at TEXT NOT NULL,
+                PRIMARY KEY (car_id, occurrence, channel_id)
+            )
+        """)
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS admin_replies (
                 admin_message_id INTEGER PRIMARY KEY,
                 user_id INTEGER NOT NULL
@@ -112,9 +184,20 @@ def init_db():
         """)
         conn.execute("""
             CREATE TABLE IF NOT EXISTS buyer_conversations (
-                user_id INTEGER PRIMARY KEY
+                user_id INTEGER PRIMARY KEY,
+                last_message_at TEXT
             )
         """)
+        buyer_conversation_columns = {
+            row["name"] for row in conn.execute(
+                "PRAGMA table_info(buyer_conversations)"
+            )
+        }
+        if "last_message_at" not in buyer_conversation_columns:
+            conn.execute(
+                "ALTER TABLE buyer_conversations ADD COLUMN "
+                "last_message_at TEXT"
+            )
         conn.execute("""
             CREATE TABLE IF NOT EXISTS buyer_inquiries (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -191,6 +274,34 @@ def get_car(car_id):
         ).fetchone()
 
 
+def get_setting(key):
+    with db() as conn:
+        row = conn.execute(
+            "SELECT value FROM app_settings WHERE key = ?", (key,)
+        ).fetchone()
+    if row:
+        return row["value"]
+    return DEFAULT_APP_SETTINGS.get(key, "")
+
+
+def set_setting(key, value):
+    if key not in DEFAULT_APP_SETTINGS:
+        raise ValueError(f"Unknown setting: {key}")
+    with db() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)",
+            (key, str(value))
+        )
+
+
+def get_public_cars(limit=20):
+    with db() as conn:
+        return conn.execute(
+            "SELECT * FROM cars WHERE status = 'published' "
+            "ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
+
+
 def get_all_cars(limit=30):
     with db() as conn:
         return conn.execute(
@@ -202,6 +313,15 @@ def get_pending_cars(limit=30):
     with db() as conn:
         return conn.execute(
             "SELECT * FROM cars WHERE status = 'pending' "
+            "ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
+
+
+def get_pending_instagram_cars(limit=30):
+    with db() as conn:
+        return conn.execute(
+            "SELECT * FROM cars WHERE instagram_status = 'awaiting_manual' "
+            "AND instagram_count < instagram_total "
             "ORDER BY id DESC LIMIT ?", (limit,)
         ).fetchall()
 
@@ -248,13 +368,27 @@ def save_car(data, photos, status="published", seller_user_id=None):
             INSERT INTO cars
             (brand, position, paint, color, year, mileage, fuel,
              price, phone, location, photos, channel_ids, created_at,
-             status, seller_user_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             status, seller_user_id, ad_package, payment_amount,
+             payment_status, payment_receipt_file_id, payment_receipt_type,
+             promotion_total, promotion_count, promotion_channel_ids,
+             promotion_next_at, instagram_total, instagram_count,
+             instagram_next_at, instagram_status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             data["brand"], data["position"], data["paint"], data["color"],
             data["year"], data["mileage"], data["fuel"], data["price"],
             data["phone"], data["location"], json.dumps(photos), "[]",
-            datetime.now().strftime("%Y-%m-%d %H:%M"), status, seller_user_id
+            datetime.now().strftime("%Y-%m-%d %H:%M"), status, seller_user_id,
+            data.get("ad_package"), data.get("payment_amount", 0),
+            data.get("payment_status", "not_required"),
+            data.get("payment_receipt_file_id"),
+            data.get("payment_receipt_type"),
+            data.get("promotion_total", 1), data.get("promotion_count", 0),
+            data.get("promotion_channel_ids", "[]"),
+            data.get("promotion_next_at"), data.get("instagram_total", 0),
+            data.get("instagram_count", 0), data.get("instagram_next_at"),
+            data.get("instagram_status", "not_required")
         ))
         return cur.lastrowid
 
@@ -320,6 +454,19 @@ def get_car_channel_posts(car_id):
     }
 
 
+def get_promotion_posts(car_id, occurrence):
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT channel_id, message_ids FROM promotion_posts "
+            "WHERE car_id = ? AND occurrence = ?",
+            (car_id, occurrence)
+        ).fetchall()
+    return {
+        row["channel_id"]: json.loads(row["message_ids"])
+        for row in rows
+    }
+
+
 def save_car_channel_posts(car_id, channel_id, message_ids):
     with db() as conn:
         conn.execute(
@@ -329,10 +476,95 @@ def save_car_channel_posts(car_id, channel_id, message_ids):
         )
 
 
+def save_promotion_post(car_id, occurrence, channel_id, message_ids):
+    with db() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO promotion_posts "
+            "(car_id, occurrence, channel_id, message_ids, posted_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                car_id, occurrence, str(channel_id), json.dumps(message_ids),
+                datetime.now().isoformat(timespec="seconds")
+            )
+        )
+
+
+def get_due_promotions():
+    now = datetime.now().isoformat(timespec="seconds")
+    with db() as conn:
+        return conn.execute(
+            "SELECT * FROM cars WHERE status = 'published' "
+            "AND promotion_total > promotion_count "
+            "AND promotion_next_at IS NOT NULL AND promotion_next_at <= ? "
+            "ORDER BY promotion_next_at",
+            (now,)
+        ).fetchall()
+
+
+def get_due_instagram_promotions():
+    now = datetime.now().isoformat(timespec="seconds")
+    with db() as conn:
+        return conn.execute(
+            "SELECT * FROM cars WHERE instagram_status = 'scheduled' "
+            "AND instagram_total > instagram_count "
+            "AND instagram_next_at IS NOT NULL AND instagram_next_at <= ? "
+            "ORDER BY instagram_next_at",
+            (now,)
+        ).fetchall()
+
+
+def update_promotion_progress(car_id, count, next_at):
+    with db() as conn:
+        conn.execute(
+            "UPDATE cars SET promotion_count = ?, promotion_next_at = ? "
+            "WHERE id = ?", (count, next_at, car_id)
+        )
+
+
+def save_promotion_selection(car_id, channel_ids, total, count, next_at):
+    with db() as conn:
+        conn.execute(
+            "UPDATE cars SET promotion_channel_ids = ?, promotion_total = ?, "
+            "promotion_count = ?, promotion_next_at = ? WHERE id = ?",
+            (
+                json.dumps([str(channel_id) for channel_id in channel_ids]),
+                total, count, next_at, car_id
+            )
+        )
+
+
+def update_instagram_progress(car_id, count, next_at, status):
+    with db() as conn:
+        conn.execute(
+            "UPDATE cars SET instagram_count = ?, instagram_next_at = ?, "
+            "instagram_status = ? WHERE id = ?",
+            (count, next_at, status, car_id)
+        )
+
+
+def update_payment_status(car_id, status):
+    with db() as conn:
+        conn.execute(
+            "UPDATE cars SET payment_status = ? WHERE id = ?",
+            (status, car_id)
+        )
+
+
+def update_instagram_status(car_id, status):
+    with db() as conn:
+        conn.execute(
+            "UPDATE cars SET instagram_status = ? WHERE id = ?",
+            (status, car_id)
+        )
+
+
 def clear_car_channel_posts(car_id):
     with db() as conn:
         conn.execute(
             "DELETE FROM car_channel_posts WHERE car_id = ?", (car_id,)
+        )
+        conn.execute(
+            "DELETE FROM promotion_posts WHERE car_id = ?", (car_id,)
         )
         conn.execute("UPDATE cars SET channel_ids = '[]' WHERE id = ?", (car_id,))
 
@@ -348,6 +580,9 @@ def delete_car_db(car_id):
     with db() as conn:
         conn.execute(
             "DELETE FROM buyer_inquiries WHERE car_id = ?", (car_id,)
+        )
+        conn.execute(
+            "DELETE FROM promotion_posts WHERE car_id = ?", (car_id,)
         )
         conn.execute("DELETE FROM cars WHERE id = ?", (car_id,))
 
@@ -372,8 +607,14 @@ def get_admin_reply_user(message_id):
 def save_buyer_conversation(user_id):
     with db() as conn:
         conn.execute(
-            "INSERT OR IGNORE INTO buyer_conversations (user_id) VALUES (?)",
-            (user_id,)
+            "INSERT OR IGNORE INTO buyer_conversations "
+            "(user_id, last_message_at) VALUES (?, ?)",
+            (user_id, datetime.now().isoformat(timespec="seconds"))
+        )
+        conn.execute(
+            "UPDATE buyer_conversations SET last_message_at = ? "
+            "WHERE user_id = ?",
+            (datetime.now().isoformat(timespec="seconds"), user_id)
         )
 
 
@@ -389,9 +630,17 @@ def get_buyer_conversations(limit=30):
     with db() as conn:
         return conn.execute(
             "SELECT user_id FROM buyer_conversations "
-            "ORDER BY rowid DESC LIMIT ?",
+            "ORDER BY last_message_at DESC, rowid DESC LIMIT ?",
             (limit,)
         ).fetchall()
+
+
+def get_latest_buyer_conversation():
+    with db() as conn:
+        return conn.execute(
+            "SELECT user_id FROM buyer_conversations "
+            "ORDER BY last_message_at DESC, rowid DESC LIMIT 1"
+        ).fetchone()
 
 
 def save_buyer_inquiry(car, user, message):
@@ -486,9 +735,13 @@ async def send_car_to_channel(car, channel_id):
     return channel_ids
 
 
-async def publish_car_to_channels(car):
-    channels = get_channels()
-    existing_posts = get_car_channel_posts(car["id"])
+async def publish_car_to_channels(car, channels=None, occurrence=1):
+    channels = channels if channels is not None else get_channels()
+    existing_posts = (
+        get_car_channel_posts(car["id"])
+        if occurrence == 1
+        else get_promotion_posts(car["id"], occurrence)
+    )
     sent_channels = []
     errors = []
     for channel in channels:
@@ -497,8 +750,13 @@ async def publish_car_to_channels(car):
             continue
         try:
             message_ids = await send_car_to_channel(car, channel_id)
-            save_car_channel_posts(car["id"], channel_id, message_ids)
-            if channel_id == CHANNEL_ID:
+            if occurrence == 1:
+                save_car_channel_posts(car["id"], channel_id, message_ids)
+            else:
+                save_promotion_post(
+                    car["id"], occurrence, channel_id, message_ids
+                )
+            if occurrence == 1 and channel_id == CHANNEL_ID:
                 save_channel_ids(car["id"], message_ids)
             sent_channels.append(channel["title"])
         except Exception as error:
@@ -509,6 +767,15 @@ async def publish_car_to_channels(car):
 async def delete_car_posts_from_channels(car_id):
     errors = []
     posts = get_car_channel_posts(car_id)
+    with db() as conn:
+        repeated_posts = conn.execute(
+            "SELECT channel_id, message_ids FROM promotion_posts "
+            "WHERE car_id = ?", (car_id,)
+        ).fetchall()
+    for row in repeated_posts:
+        posts.setdefault(row["channel_id"], []).extend(
+            json.loads(row["message_ids"])
+        )
     for channel_id, message_ids in posts.items():
         for message_id in message_ids:
             try:
@@ -560,6 +827,22 @@ class SellerSubscription(StatesGroup):
     channels = State()
 
 
+class AdminBroadcast(StatesGroup):
+    channels = State()
+
+
+class SellerPackage(StatesGroup):
+    choose = State()
+
+
+class SellerPayment(StatesGroup):
+    receipt = State()
+
+
+class AdminSettings(StatesGroup):
+    value = State()
+
+
 # ================= КЛАВИАТУРАЛАР =================
 def main_menu(is_admin=False):
     rows = [
@@ -581,6 +864,8 @@ def admin_menu():
         [InlineKeyboardButton(text="✏️ Эълонни таҳрирлаш", callback_data="admin:editlist")],
         [InlineKeyboardButton(text="🗑 Эълонни ўчириш", callback_data="admin:deletelist")],
         [InlineKeyboardButton(text="📣 Каналларни бошқариш", callback_data="admin:channels")],
+        [InlineKeyboardButton(text="➕ Канал қўшиш", callback_data="admin:channel:add")],
+        [InlineKeyboardButton(text="💳 Реклама ва тўлов созламалари", callback_data="admin:settings")],
         [InlineKeyboardButton(text="📩 Харидор мурожаатлари", callback_data="admin:buyers")],
         [InlineKeyboardButton(text="📊 Статистика", callback_data="admin:stats")]
     ])
@@ -656,6 +941,15 @@ def seller_review_keyboard(car_id):
     ])
 
 
+def instagram_manual_keyboard(car_id):
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(
+            text="✅ Instagram’га жойладим",
+            callback_data=f"seller:instagram:done:{car_id}"
+        )
+    ]])
+
+
 def seller_broadcast_keyboard(car_id):
     return InlineKeyboardMarkup(inline_keyboard=[
         [
@@ -669,6 +963,86 @@ def seller_broadcast_keyboard(car_id):
             )
         ]
     ])
+
+
+AD_PACKAGE_DETAILS = {
+    "telegram_1": ("Telegram", 1, "price_telegram_1"),
+    "telegram_3": ("Telegram", 3, "price_telegram_3"),
+    "instagram_1": ("Instagram", 1, "price_instagram_1"),
+    "instagram_3": ("Instagram", 3, "price_instagram_3"),
+    "combo_1": ("Telegram + Instagram", 1, "price_combo_1"),
+    "combo_3": ("Telegram + Instagram", 3, "price_combo_3")
+}
+
+SETTING_LABELS = {
+    "paid_subscriber_threshold": "Обуналар чегараси",
+    "subscriber_channel": "Чегара текшириладиган Telegram канал",
+    "price_telegram_1": "Telegram 1 марта нархи",
+    "price_telegram_3": "Telegram 3 марта нархи",
+    "price_instagram_1": "Instagram 1 марта нархи",
+    "price_instagram_3": "Instagram 3 марта нархи",
+    "price_combo_1": "Telegram + Instagram 1 марта нархи",
+    "price_combo_3": "Telegram + Instagram 3 марта нархи",
+    "telegram_page_url": "Telegram саҳифа ҳаволаси",
+    "instagram_page_url": "Instagram саҳифа ҳаволаси",
+    "payment_card_number": "Тўлов картаси рақами",
+    "payment_card_holder": "Карта эгаси"
+}
+
+
+def format_sum(value):
+    return f"{int(value):,}".replace(",", " ") + " сўм"
+
+
+def seller_package_keyboard():
+    rows = []
+    for package_id, (platform, count, price_key) in AD_PACKAGE_DETAILS.items():
+        rows.append([InlineKeyboardButton(
+            text=f"{platform} — {count} марта: "
+                 f"{format_sum(get_setting(price_key))}",
+            callback_data=f"seller:package:{package_id}"
+        )])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_broadcast_keyboard(car_id, channels, selected):
+    selected = {str(channel_id) for channel_id in selected}
+    rows = [
+        [InlineKeyboardButton(
+            text=f"{'✅' if str(channel['channel_id']) in selected else '⬜'} "
+                 f"{channel['title'][:35]}",
+            callback_data=(
+                f"admin:broadcast:toggle:{car_id}:{channel['channel_id']}"
+            )
+        )]
+        for channel in channels
+    ]
+    rows.extend([
+        [InlineKeyboardButton(
+            text="☑️ Барча каналларни танлаш",
+            callback_data=f"admin:broadcast:all:{car_id}"
+        )],
+        [InlineKeyboardButton(
+            text="📣 Танланган каналларга тарқатиш",
+            callback_data=f"admin:broadcast:send:{car_id}"
+        )],
+        [InlineKeyboardButton(
+            text="❌ Бекор қилиш",
+            callback_data=f"admin:broadcast:cancel:{car_id}"
+        )]
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_settings_keyboard():
+    rows = [
+        [InlineKeyboardButton(
+            text=f"✏️ {SETTING_LABELS[key]}",
+            callback_data=f"admin:setting:{key}"
+        )]
+        for key in SETTING_LABELS
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 MENU_ACTIONS = {
@@ -763,6 +1137,117 @@ async def open_admin_panel(message: Message, state: FSMContext):
     await message.answer("⚙️ Администратор панели:", reply_markup=admin_menu())
 
 
+@dp.callback_query(F.data == "admin:settings")
+async def admin_ad_settings(callback: CallbackQuery, state: FSMContext):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Рухсат йўқ.", show_alert=True)
+        return
+    await state.clear()
+    card_number = get_setting("payment_card_number")
+    card_state = (
+        f"**** {card_number[-4:]}" if card_number else "созланмаган"
+    )
+    text = (
+        "💳 РЕКЛАМА ВА ТЎЛОВ СОЗЛАМАЛАРИ\n\n"
+        f"Чегара: {get_setting('paid_subscriber_threshold')} обуначи\n"
+        f"Текшириладиган канал: {get_setting('subscriber_channel')}\n"
+        f"Telegram: {get_setting('telegram_page_url')}\n"
+        f"Instagram: {get_setting('instagram_page_url')}\n"
+        f"Карта: {card_state}\n"
+        f"Карта эгаси: {get_setting('payment_card_holder') or 'созланмаган'}\n\n"
+        + "\n".join(
+            f"{SETTING_LABELS[key]}: {format_sum(get_setting(key))}"
+            for key in (
+                "price_telegram_1", "price_telegram_3",
+                "price_instagram_1", "price_instagram_3",
+                "price_combo_1", "price_combo_3"
+            )
+        )
+    )
+    await callback.message.answer(text, reply_markup=admin_settings_keyboard())
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("admin:setting:"))
+async def admin_edit_setting(callback: CallbackQuery, state: FSMContext):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Рухсат йўқ.", show_alert=True)
+        return
+    key = callback.data.rsplit(":", 1)[1]
+    if key not in SETTING_LABELS:
+        await callback.answer("Созлама топилмади.", show_alert=True)
+        return
+    await state.clear()
+    await state.update_data(setting_key=key)
+    await state.set_state(AdminSettings.value)
+    await callback.message.answer(
+        f"✏️ Янги қийматни юборинг: {SETTING_LABELS[key]}"
+    )
+    await callback.answer()
+
+
+@dp.message(AdminSettings.value, F.from_user.id == ADMIN_ID, F.text)
+async def save_admin_setting(message: Message, state: FSMContext):
+    data = await state.get_data()
+    key = data.get("setting_key")
+    if key not in SETTING_LABELS:
+        await state.clear()
+        await message.answer("❌ Созлама топилмади. Панелдан қайта танланг.")
+        return
+
+    value = message.text.strip()
+    if key in {
+        "paid_subscriber_threshold",
+        "price_telegram_1", "price_telegram_3",
+        "price_instagram_1", "price_instagram_3",
+        "price_combo_1", "price_combo_3"
+    }:
+        if not value.isdigit() or int(value) < 1:
+            await message.answer("❗ 0 дан катта бутун сон киритинг.")
+            return
+        value = str(int(value))
+    elif key == "subscriber_channel":
+        channel_id, error = parse_channel_identifier(value)
+        if error:
+            await message.answer(f"❗ {error}")
+            return
+        value = str(channel_id)
+    elif key in {"telegram_page_url", "instagram_page_url"}:
+        url = value if "://" in value else f"https://{value}"
+        parsed = urlparse(url)
+        expected_host = (
+            {"t.me", "www.t.me", "telegram.me", "www.telegram.me"}
+            if key == "telegram_page_url"
+            else {"instagram.com", "www.instagram.com"}
+        )
+        if parsed.scheme != "https" or parsed.netloc.lower() not in expected_host:
+            await message.answer(
+                "❗ Тегишли https://t.me/... ёки "
+                "https://instagram.com/... ҳаволасини юборинг."
+            )
+            return
+        value = url
+    elif key == "payment_card_number":
+        digits = "".join(character for character in value if character.isdigit())
+        if len(digits) != 16:
+            await message.answer("❗ 16 хонали карта рақамини киритинг.")
+            return
+        value = " ".join(
+            digits[index:index + 4] for index in range(0, len(digits), 4)
+        )
+    elif key == "payment_card_holder":
+        if not value or len(value) > 100:
+            await message.answer("❗ Карта эгасининг исмини киритинг.")
+            return
+
+    set_setting(key, value)
+    await state.clear()
+    await message.answer(
+        f"✅ {SETTING_LABELS[key]} янгиланди.",
+        reply_markup=admin_menu()
+    )
+
+
 @dp.callback_query(F.data == "admin:pending")
 async def admin_pending_list(callback: CallbackQuery, state: FSMContext):
     if callback.from_user.id != ADMIN_ID:
@@ -771,17 +1256,31 @@ async def admin_pending_list(callback: CallbackQuery, state: FSMContext):
     await state.clear()
 
     cars = get_pending_cars()
-    if not cars:
+    instagram_cars = get_pending_instagram_cars()
+    if not cars and not instagram_cars:
         await callback.message.answer("📥 Кўриб чиқиш учун янги эълон йўқ.")
         await callback.answer()
         return
 
-    await callback.message.answer(f"📥 Кўриб чиқиш керак бўлган эълонлар: {len(cars)}")
+    await callback.message.answer(
+        f"📥 Тўлов/эълон текшируви: {len(cars)} та; "
+        f"Instagram’да жойлаш керак: {len(instagram_cars)} та."
+    )
     for car in cars:
         seller_id = car["seller_user_id"] or "номаълум"
+        package = AD_PACKAGE_DETAILS.get(car["ad_package"])
+        package_info = ""
+        if package:
+            platform, count, _ = package
+            package_info = (
+                f"\n📦 {platform}, {count} марта — "
+                f"{format_sum(car['payment_amount'])}"
+            )
         caption = (
             f"📥 Янги сотув эълони №{car['id']}\n"
-            f"👤 Сотувчи ID: {seller_id}\n\n"
+            f"👤 Сотувчи ID: {seller_id}"
+            f"{package_info}\n"
+            f"💳 Тўлов: {car['payment_status']}\n\n"
             f"{format_car(car)}"
         )
         photos = json.loads(car["photos"] or "[]")
@@ -796,6 +1295,32 @@ async def admin_pending_list(callback: CallbackQuery, state: FSMContext):
             await callback.message.answer(
                 caption, reply_markup=seller_review_keyboard(car["id"])
             )
+        if car["payment_receipt_file_id"]:
+            receipt_caption = (
+                f"🧾 Эълон №{car['id']} учун тўлов чеки — "
+                f"{format_sum(car['payment_amount'])}"
+            )
+            if car["payment_receipt_type"] == "photo":
+                await bot.send_photo(
+                    callback.message.chat.id,
+                    car["payment_receipt_file_id"],
+                    caption=receipt_caption
+                )
+            else:
+                await bot.send_document(
+                    callback.message.chat.id,
+                    car["payment_receipt_file_id"],
+                    caption=receipt_caption
+                )
+    for car in instagram_cars:
+        package = AD_PACKAGE_DETAILS.get(car["ad_package"])
+        platform, total, _ = package or ("Instagram", 1, "")
+        await callback.message.answer(
+            f"📸 Instagram’да жойлаш керак: эълон №{car['id']}\n"
+            f"Тариф: {platform}, {total} марта\n\n"
+            f"{format_car(car)}",
+            reply_markup=instagram_manual_keyboard(car["id"])
+        )
     await callback.answer()
 
 
@@ -1071,6 +1596,86 @@ async def find_unsubscribed_channels(channels, user_id):
     return retry_channels, not_joined, check_errors
 
 
+def ad_offer_text():
+    telegram_count = len(get_channels())
+    return (
+        f"📢 Telegram пакетлари барча {telegram_count} та уланган "
+        "Telegram каналига тарқатилади.\n"
+        "📩 1 марталик Telegram эълони: "
+        f"{format_sum(get_setting('price_telegram_1'))}\n"
+        "🌐 1 марталик Instagram эълони: "
+        f"{format_sum(get_setting('price_instagram_1'))}\n\n"
+        "📩 3 марталик Telegram эълони: "
+        f"{format_sum(get_setting('price_telegram_3'))}\n"
+        "🌐 3 марталик Instagram эълони: "
+        f"{format_sum(get_setting('price_instagram_3'))}\n\n"
+        "🔥 Telegram ва Instagram учун биргаликда:\n"
+        "1 марта: "
+        f"{format_sum(get_setting('price_combo_1'))}\n"
+        "3 марта: "
+        f"{format_sum(get_setting('price_combo_3'))} "
+        "(ҳар 3 кунда бир марта)\n\n"
+        "Instagram эълонлари администратор томонидан қўлда жойланади.\n\n"
+        "Асосий Telegram каналимиз: 👇\n"
+        f"{get_setting('telegram_page_url')}\n\n"
+        "Instagram саҳифамиз: 👇\n"
+        f"{get_setting('instagram_page_url')}"
+    )
+
+
+async def begin_seller_form(message: Message, state: FSMContext):
+    try:
+        threshold = int(get_setting("paid_subscriber_threshold"))
+        subscriber_count = await bot.get_chat_member_count(
+            get_setting("subscriber_channel")
+        )
+    except (TypeError, ValueError) as error:
+        await message.answer(
+            f"❌ Реклама тўлов чегараси созламаси нотўғри: {error}"
+        )
+        return
+    except Exception as error:
+        await message.answer(
+            "❌ Обуначилар сонини текшириб бўлмади. "
+            "Администратор канал ID'си ва бот ҳуқуқларини текширсин.\n"
+            f"Хатолик: {error}"
+        )
+        return
+
+    await state.clear()
+    requires_payment = subscriber_count >= threshold
+    await state.update_data(
+        seller_submission=True, payment_required=requires_payment
+    )
+    if requires_payment:
+        if not get_setting("payment_card_number") or not get_setting(
+            "payment_card_holder"
+        ):
+            await state.clear()
+            await message.answer(
+                "❌ Тўлов картаси ҳали администратор томонидан "
+                "созланмаган. Кейинроқ қайта уриниб кўринг."
+            )
+            return
+        await state.set_state(SellerPackage.choose)
+        await message.answer(
+            ad_offer_text()
+            + "\n\nПакетни танланг. Машина маълумотлари ва расмларидан "
+            "кейин тўлов чекини юбориш шарт:",
+            reply_markup=seller_package_keyboard()
+        )
+        return
+
+    await state.set_state(CarForm.brand)
+    await message.answer(
+        "Машина сотиш учун қуйидаги маълумотларни юборинг:\n"
+        "✅ Расм (1 тадан 4 тагача)\n"
+        "✅ Модель\n✅ Позиция\n✅ Краска\n✅ Ранги\n✅ Йили\n"
+        "✅ Пробег\n✅ Ёқилғи\n✅ Нархи\n✅ Телефон\n✅ Вилоят\n\n"
+        "🚘 Машина моделини киритинг:"
+    )
+
+
 @dp.message(F.text == "🚘 Машина сотиш")
 async def start_seller_listing(message: Message, state: FSMContext):
     channels = get_channels()
@@ -1085,14 +1690,8 @@ async def start_seller_listing(message: Message, state: FSMContext):
     retry_channels, not_joined, check_errors = (
         await find_unsubscribed_channels(channels, message.from_user.id)
     )
-    await state.clear()
-    await state.update_data(seller_submission=True)
     if not retry_channels:
-        await state.set_state(CarForm.brand)
-        await message.answer(
-            "✅ Барча каналларга обуна эканингиз тасдиқланди.\n"
-            "🚘 Машина моделини киритинг:"
-        )
+        await begin_seller_form(message, state)
         return
 
     await state.set_state(SellerSubscription.channels)
@@ -1155,13 +1754,56 @@ async def check_seller_subscriptions(
         )
         return
 
-    await state.clear()
-    await state.update_data(seller_submission=True)
+    await begin_seller_form(callback.message, state)
+
+
+@dp.callback_query(F.data.startswith("seller:package:"))
+async def choose_seller_package(
+    callback: CallbackQuery, state: FSMContext
+):
+    package_id = callback.data.rsplit(":", 1)[1]
+    package = AD_PACKAGE_DETAILS.get(package_id)
+    if not package or await state.get_state() != SellerPackage.choose.state:
+        await callback.answer("Тариф танлаш вақти ўтган.", show_alert=True)
+        return
+    if not get_setting("payment_card_number") or not get_setting(
+        "payment_card_holder"
+    ):
+        await state.clear()
+        await callback.message.answer(
+            "❌ Тўлов маълумотлари созланмаган. Администраторга мурожаат қилинг."
+        )
+        await callback.answer()
+        return
+
+    platform, count, price_key = package
+    includes_telegram = platform in {"Telegram", "Telegram + Instagram"}
+    includes_instagram = platform in {"Instagram", "Telegram + Instagram"}
+    await state.update_data(
+        ad_package=package_id,
+        payment_amount=int(get_setting(price_key)),
+        payment_status="pending",
+        promotion_total=count if includes_telegram else 0,
+        promotion_count=0,
+        promotion_channel_ids="[]",
+        instagram_total=count if includes_instagram else 0,
+        instagram_count=0,
+        instagram_status=(
+            "awaiting_manual" if includes_instagram else "not_required"
+        )
+    )
     await state.set_state(CarForm.brand)
     await callback.message.answer(
-        "✅ Барча каналларга обунага аъзо эканингиз тасдиқланди.\n"
+        "Машина сотиш учун қуйидаги маълумотларни юборинг:\n"
+        "✅ Расм (1 тадан 4 тагача)\n"
+        "✅ Модель\n✅ Позиция\n✅ Краска\n✅ Ранги\n✅ Йили\n"
+        "✅ Пробег\n✅ Ёқилғи\n✅ Нархи\n✅ Телефон\n✅ Вилоят\n\n"
+        f"💳 Танланган тариф: {platform}, {count} марта — "
+        f"{format_sum(get_setting(price_key))}.\n"
+        "Барча маълумот ва расмлардан кейин тўлов чекини юборинг.\n\n"
         "🚘 Машина моделини киритинг:"
     )
+    await callback.answer()
 
 
 @dp.message(CarForm.brand)
@@ -1264,22 +1906,66 @@ async def finish_photos(message: Message, state: FSMContext):
         await message.answer("❗ Аввал камида битта расм юборинг.")
         return
 
+    if data.get("payment_required"):
+        await state.set_state(SellerPayment.receipt)
+        amount = format_sum(data["payment_amount"])
+        await message.answer(
+            "💳 Тўловни қуйидаги картага амалга оширинг:\n"
+            f"Карта: {get_setting('payment_card_number')}\n"
+            f"Карта эгаси: {get_setting('payment_card_holder')}\n"
+            f"Сумма: {amount}\n\n"
+            "✅ Тўлов чекининг расмини юборинг. Чексиз эълон қабул қилинмайди."
+        )
+        return
+
+    await save_and_submit_car(message, state, data)
+
+
+async def save_and_submit_car(
+    message: Message, state: FSMContext, data, receipt_message=None
+):
     seller_submission = data.get("seller_submission", False)
+    if receipt_message:
+        receipt_photo = (
+            receipt_message.photo[-1].file_id
+            if receipt_message.photo else None
+        )
+        receipt_document = (
+            receipt_message.document.file_id
+            if receipt_message.document else None
+        )
+        data["payment_receipt_file_id"] = receipt_photo or receipt_document
+        data["payment_receipt_type"] = (
+            "photo" if receipt_photo else "document"
+        )
+        data["payment_status"] = "pending"
+
     seller_user_id = message.from_user.id if seller_submission else None
     car_id = save_car(
         data,
-        photos,
-        status="pending" if seller_submission else "published",
+        data.get("photos", []),
+        status="pending" if seller_submission else "draft",
         seller_user_id=seller_user_id
     )
     car = get_car(car_id)
 
     try:
         if seller_submission:
+            package_id = car["ad_package"]
+            package = AD_PACKAGE_DETAILS.get(package_id)
+            package_label = ""
+            if package:
+                platform, count, _ = package
+                package_label = (
+                    f"\n📦 Тариф: {platform}, {count} марта\n"
+                    f"💳 Тўлов: {format_sum(car['payment_amount'])}\n"
+                    f"🧾 Чек: {'бор' if car['payment_receipt_file_id'] else 'талаб қилинмаган'}\n"
+                )
             seller_caption = (
-                f"{format_seller_info(message.from_user)}\n\n"
-                f"{format_car(car)}"
+                f"{format_seller_info(message.from_user)}\n"
+                f"{package_label}\n{format_car(car)}"
             )
+            photos = data.get("photos", [])
             if len(photos) == 1:
                 await bot.send_photo(
                     ADMIN_ID, photos[0], caption=seller_caption
@@ -1293,47 +1979,217 @@ async def finish_photos(message: Message, state: FSMContext):
                     for index, photo in enumerate(photos)
                 ]
                 await bot.send_media_group(ADMIN_ID, media)
+            if receipt_message:
+                await bot.copy_message(
+                    ADMIN_ID,
+                    from_chat_id=message.chat.id,
+                    message_id=receipt_message.message_id
+                )
             await bot.send_message(
                 ADMIN_ID,
-                f"📥 Янги сотув эълонини тасдиқланг ёки рад этинг "
-                f"(№{car_id}).",
+                f"📥 Янги сотув эълони №{car_id}. "
+                "Тўловни текшириб, тасдиқланг ёки рад этинг.",
                 reply_markup=seller_review_keyboard(car_id)
             )
             await message.answer(
-                "📋 Сиз киритган машина маълумотлари:\n\n"
-                f"{format_car(car)}\n\n"
-                "✅ Эълонингиз администраторга юборилди. "
-                f"Тасдиқлангач каналга чиқади. Рақами: {car_id}",
+                f"✅ Эълонингиз администраторга юборилди. "
+                f"Текширувдан кейин жойланади. Рақами: {car_id}",
                 reply_markup=main_menu(message.from_user.id == ADMIN_ID)
             )
+            await state.clear()
         else:
-            channels = get_channels()
-            sent_channels, errors = await publish_car_to_channels(car)
-            if not channels:
-                await message.answer(
-                    "❌ Каналлар қўшилмаган. Администратор панелида "
-                    "аввал каналларни киритинг."
-                )
-            elif errors:
-                await message.answer(
-                    f"⚠️ Эълон {len(sent_channels)}/{len(channels)} та каналга "
-                    "жойланди.\n"
-                    + "\n".join(f"• {title}: {error}" for title, error in errors)
-                )
-            else:
-                await message.answer(
-                    f"✅ Эълон {len(channels)} та каналга жойланди!\n"
-                    f"Эълон рақами: {car_id}",
-                    reply_markup=main_menu(message.from_user.id == ADMIN_ID)
-                )
+            await state.clear()
+            await show_admin_broadcast_selector(message, state, car_id)
     except Exception as error:
+        await state.clear()
         await message.answer(
             f"❌ Эълонни юборишда хатолик:\n{error}\n\n"
-            "Бот администраторда /start босилганини ва каналга пост "
-            "жойлаш ҳуқуқи борлигини текширинг.",
+            "Маълумот сақланган бўлиши мумкин; администратор панелидан "
+            "эълон ҳолатини текширинг.",
             reply_markup=main_menu(message.from_user.id == ADMIN_ID)
         )
+
+
+async def show_admin_broadcast_selector(
+    message: Message, state: FSMContext, car_id: int
+):
+    channels = get_channels()
+    if not channels:
+        await state.clear()
+        await message.answer(
+            f"✅ Эълон №{car_id} сақланди, аммо уланган канал йўқ. "
+            "Канал қўшгандан кейин админ панелидан тарқатиш мумкин."
+        )
+        return
+    car = get_car(car_id)
+    try:
+        selected = json.loads(car["promotion_channel_ids"] or "[]")
+    except json.JSONDecodeError:
+        selected = []
     await state.clear()
+    await state.update_data(
+        broadcast_car_id=car_id,
+        selected_channel_ids=[str(channel_id) for channel_id in selected]
+    )
+    await state.set_state(AdminBroadcast.channels)
+    await message.answer(
+        f"📣 Эълон №{car_id} учун каналларни танланг:",
+        reply_markup=admin_broadcast_keyboard(car_id, channels, selected)
+    )
+
+
+@dp.callback_query(F.data.startswith("admin:broadcast:"))
+async def admin_broadcast_action(
+    callback: CallbackQuery, state: FSMContext
+):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Рухсат йўқ.", show_alert=True)
+        return
+    parts = callback.data.split(":", 4)
+    if len(parts) < 4:
+        await callback.answer("Тарқатиш маълумоти нотўғри.", show_alert=True)
+        return
+    action = parts[2]
+    try:
+        car_id = int(parts[3])
+    except ValueError:
+        await callback.answer("Эълон рақами нотўғри.", show_alert=True)
+        return
+
+    if action == "open":
+        car = get_car(car_id)
+        if not car or car["status"] != "draft":
+            await callback.answer("Тарқатилмаган эълон топилмади.", show_alert=True)
+            return
+        await show_admin_broadcast_selector(
+            callback.message, state, car_id
+        )
+        await callback.answer()
+        return
+
+    data = await state.get_data()
+    if (
+        await state.get_state() != AdminBroadcast.channels.state
+        or data.get("broadcast_car_id") != car_id
+    ):
+        await callback.answer(
+            "Тарқатиш сессияси топилмади. Эълонни админ панелидан қайта очинг.",
+            show_alert=True
+        )
+        return
+
+    channels = get_channels()
+    selected = [str(value) for value in data.get("selected_channel_ids", [])]
+    available = {str(channel["channel_id"]) for channel in channels}
+    if action == "all":
+        selected = (
+            [] if set(selected) == available else
+            [str(channel["channel_id"]) for channel in channels]
+        )
+    elif action == "toggle" and len(parts) == 5:
+        channel_id = parts[4]
+        if channel_id not in available:
+            await callback.answer("Канал рўйхатда йўқ.", show_alert=True)
+            return
+        if channel_id in selected:
+            selected.remove(channel_id)
+        else:
+            selected.append(channel_id)
+    elif action == "cancel":
+        await state.clear()
+        await callback.message.edit_reply_markup(reply_markup=None)
+        await callback.answer("Тарқатиш бекор қилинди.")
+        return
+    elif action == "send":
+        if not selected:
+            await callback.answer(
+                "Аввал камида битта канални танланг.", show_alert=True
+            )
+            return
+        selected_channels = [
+            channel for channel in channels
+            if str(channel["channel_id"]) in selected
+        ]
+        car = get_car(car_id)
+        if not car or car["status"] != "draft":
+            await callback.answer(
+                "Эълон топилмади ёки аллақачон тарқатилган.",
+                show_alert=True
+            )
+            return
+
+        save_promotion_selection(
+            car_id, selected, total=1, count=0, next_at=None
+        )
+        car = get_car(car_id)
+        sent_channels, errors = await publish_car_to_channels(
+            car, channels=selected_channels
+        )
+        if errors:
+            await callback.message.answer(
+                f"⚠️ {len(sent_channels)}/{len(selected_channels)} та каналга "
+                "юборилди. Қолганларини тугмани қайта босиб урининг:\n"
+                + "\n".join(f"• {title}: {error}" for title, error in errors)
+            )
+            await callback.answer(
+                "Айрим каналларга жойлаш муваффақиятсиз.",
+                show_alert=True
+            )
+            return
+
+        update_car_status(car_id, "published")
+        save_promotion_selection(
+            car_id, selected, total=1, count=1, next_at=None
+        )
+        await state.clear()
+        await callback.message.edit_reply_markup(reply_markup=None)
+        await callback.message.answer(
+            f"✅ Эълон №{car_id} {len(selected_channels)} та танланган каналга "
+            "тарқатилди."
+        )
+        await callback.answer("Эълон тарқатилди.")
+        return
+    else:
+        await callback.answer("Амал нотўғри.", show_alert=True)
+        return
+
+    await state.update_data(selected_channel_ids=selected)
+    await callback.message.edit_reply_markup(
+        reply_markup=admin_broadcast_keyboard(car_id, channels, selected)
+    )
+    await callback.answer("Танлов янгиланди.")
+
+
+@dp.message(SellerPayment.receipt, F.photo)
+async def receive_payment_receipt_photo(
+    message: Message, state: FSMContext
+):
+    data = await state.get_data()
+    if not data.get("payment_required"):
+        await state.clear()
+        await message.answer("❌ Тўлов маълумоти топилмади. Қайта бошланг.")
+        return
+    await save_and_submit_car(message, state, data, message)
+
+
+@dp.message(SellerPayment.receipt, F.document)
+async def receive_payment_receipt_document(
+    message: Message, state: FSMContext
+):
+    data = await state.get_data()
+    if not data.get("payment_required"):
+        await state.clear()
+        await message.answer("❌ Тўлов маълумоти топилмади. Қайта бошланг.")
+        return
+    await save_and_submit_car(message, state, data, message)
+
+
+@dp.message(SellerPayment.receipt)
+async def require_payment_receipt(message: Message):
+    await message.answer(
+        "❗ Тўлов чекининг расми ёки ҳужжатини юборинг. "
+        "Чексиз эълон қабул қилинмайди."
+    )
 
 
 @dp.message(F.text == "📋 Менинг эълонларим")
@@ -1351,7 +2207,9 @@ async def show_seller_listings(message: Message, state: FSMContext):
     status_labels = {
         "pending": "⏳ Администратор кўриб чиқяпти",
         "published": "✅ Каналларга жойланган",
-        "rejected": "❌ Рад этилган"
+        "rejected": "❌ Рад этилган",
+        "draft": "📝 Каналларга тарқатилмаган",
+        "instagram_pending": "📸 Instagram’да жойлаш кутиляпти"
     }
     for car in cars:
         status = status_labels.get(car["status"], car["status"])
@@ -1532,10 +2390,23 @@ async def admin_buyer_list(callback: CallbackQuery, state: FSMContext):
 
     buyers = get_buyer_conversations()
     inquiries = get_recent_buyer_inquiries()
+    latest_buyer = get_latest_buyer_conversation()
     if not buyers and not inquiries:
         await callback.message.answer("Ҳали харидорлардан мурожаат келмаган.")
         await callback.answer()
         return
+
+    if latest_buyer:
+        await callback.message.answer(
+            f"🆕 Охирги мурожаат қилган фойдаланувчи: "
+            f"{latest_buyer['user_id']}",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(
+                    text="✉️ Охирги фойдаланувчига ёзиш",
+                    callback_data=f"admin:chat:{latest_buyer['user_id']}"
+                )
+            ]])
+        )
 
     if inquiries:
         await callback.message.answer("📩 Сўнгги машина бўйича мурожаатлар:")
@@ -1730,7 +2601,23 @@ async def search_cars(message: Message, state: FSMContext):
 @dp.message(F.text == "📢 Барча эълонлар")
 async def show_channel(message: Message, state: FSMContext):
     await state.clear()
-    await message.answer("📢 Барча эълонлар: https://t.me/UZ_GM_onlayn")
+    cars = get_public_cars()
+    if not cars:
+        await message.answer("Ҳозирча эълон қилинган машиналар йўқ.")
+        return
+
+    await message.answer(f"📢 Эълон қилинган машиналар: {len(cars)} та.")
+    for car in cars:
+        photos = json.loads(car["photos"] or "[]")
+        text = format_car(car)
+        keyboard = contact_keyboard(car["id"])
+        if photos:
+            await bot.send_photo(
+                message.chat.id, photos[0],
+                caption=text, reply_markup=keyboard
+            )
+        else:
+            await message.answer(text, reply_markup=keyboard)
 
 
 @dp.callback_query(F.data.startswith("seller:approve:"))
@@ -1752,6 +2639,26 @@ async def approve_seller_listing(
         await callback.answer("Бу эълон кўриб чиқилган ёки топилмади.", show_alert=True)
         return
 
+    if car["payment_amount"] > 0:
+        if not car["payment_receipt_file_id"]:
+            await callback.answer(
+                "Тўлов чеки йўқ. Чек келмагунча қабул қилиб бўлмайди.",
+                show_alert=True
+            )
+            return
+        update_payment_status(car_id, "approved")
+
+    if car["promotion_total"] == 0 and car["instagram_total"] > 0:
+        update_car_status(car_id, "instagram_pending")
+        update_instagram_status(car_id, "awaiting_manual")
+        await callback.message.answer(
+            f"💳 Эълон №{car_id} тўлови тасдиқланди. Instagram’га қўлда "
+            "жойланг, кейин тугмани босинг:",
+            reply_markup=instagram_manual_keyboard(car_id)
+        )
+        await callback.answer("Instagram эълони админга берилди.")
+        return
+
     channels = get_channels()
     if not channels:
         await callback.answer(
@@ -1762,7 +2669,12 @@ async def approve_seller_listing(
     channel_names = "\n".join(f"• {channel['title']}" for channel in channels)
     await callback.message.answer(
         f"📣 Эълон №{car_id} ни ушбу {len(channels)} та каналга юборишни "
-        f"тасдиқлайсизми?\n\n{channel_names}",
+        f"тасдиқлайсизми?\n\n{channel_names}"
+        + (
+            "\n\nInstagram ҳам танланган. Telegram’га жойлангандан кейин "
+            "Instagram’ни админ қўлда жойлайди."
+            if car["instagram_total"] > 0 else ""
+        ),
         reply_markup=seller_broadcast_keyboard(car_id)
     )
     await callback.answer()
@@ -1792,7 +2704,15 @@ async def publish_seller_listing(
         await callback.answer("Каналлар рўйхати бўш.", show_alert=True)
         return
 
-    sent_channels, errors = await publish_car_to_channels(car)
+    channel_ids = [str(channel["channel_id"]) for channel in channels]
+    post_total = max(1, car["promotion_total"])
+    save_promotion_selection(
+        car_id, channel_ids, post_total, count=0, next_at=None
+    )
+    car = get_car(car_id)
+    sent_channels, errors = await publish_car_to_channels(
+        car, channels=channels
+    )
     if errors:
         await callback.message.answer(
             f"⚠️ Ҳозирча {len(sent_channels)}/{len(channels)} та каналга "
@@ -1805,13 +2725,31 @@ async def publish_seller_listing(
         return
 
     update_car_status(car_id, "published")
+    next_at = (
+        (datetime.now() + timedelta(days=3)).isoformat(timespec="seconds")
+        if post_total > 1 else None
+    )
+    update_promotion_progress(car_id, count=1, next_at=next_at)
     await callback.message.edit_reply_markup(reply_markup=None)
+    if car["instagram_total"] > car["instagram_count"]:
+        update_instagram_status(car_id, "awaiting_manual")
+        await bot.send_message(
+            ADMIN_ID,
+            f"📸 Эълон №{car_id} ни Instagram’га қўлда жойланг, "
+            "кейин тугмани босинг:",
+            reply_markup=instagram_manual_keyboard(car_id)
+        )
     if car["seller_user_id"]:
         try:
+            instagram_note = (
+                " Instagram жойлашини администратор қўлда бажаради."
+                if car["instagram_total"] > 0 else ""
+            )
             await bot.send_message(
                 car["seller_user_id"],
                 f"✅ Эълонингиз администратор томонидан тасдиқланди ва "
-                f"{len(channels)} та каналга жойланди. Эълон рақами: {car_id}"
+                f"{len(channels)} та каналга жойланди."
+                f"{instagram_note} Эълон рақами: {car_id}"
             )
         except Exception as error:
             await callback.message.answer(
@@ -1864,6 +2802,8 @@ async def reject_seller_listing(
         return
 
     update_car_status(car_id, "rejected")
+    if car["payment_amount"] > 0:
+        update_payment_status(car_id, "rejected")
     await callback.message.edit_reply_markup(reply_markup=None)
     if car["seller_user_id"]:
         try:
@@ -1877,6 +2817,61 @@ async def reject_seller_listing(
                 f"Эълон рад этилди, аммо сотувчига хабар етказилмади: {error}"
             )
     await callback.answer("Эълон рад этилди.")
+
+
+@dp.callback_query(F.data.startswith("seller:instagram:done:"))
+async def confirm_instagram_publication(
+    callback: CallbackQuery, state: FSMContext
+):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Рухсат йўқ.", show_alert=True)
+        return
+    await state.clear()
+    try:
+        car_id = int(callback.data.rsplit(":", 1)[1])
+    except (ValueError, IndexError):
+        await callback.answer("Эълон рақами нотўғри.", show_alert=True)
+        return
+
+    car = get_car(car_id)
+    if (
+        not car
+        or car["instagram_status"] != "awaiting_manual"
+        or car["instagram_count"] >= car["instagram_total"]
+    ):
+        await callback.answer(
+            "Ҳозир Instagram’да жойлаш керак бўлган эълон йўқ.",
+            show_alert=True
+        )
+        return
+
+    count = car["instagram_count"] + 1
+    next_at = (
+        (datetime.now() + timedelta(days=3)).isoformat(timespec="seconds")
+        if count < car["instagram_total"] else None
+    )
+    next_status = "scheduled" if next_at else "published"
+    update_instagram_progress(car_id, count, next_at, next_status)
+    await callback.message.edit_reply_markup(reply_markup=None)
+
+    if next_at:
+        await callback.message.answer(
+            f"✅ Instagram нашри {count}/{car['instagram_total']} деб белгилади. "
+            "Кейинги нашр 3 кундан кейин админга эслатилади."
+        )
+    else:
+        if car["promotion_total"] == 0:
+            update_car_status(car_id, "published")
+        if car["seller_user_id"]:
+            await bot.send_message(
+                car["seller_user_id"],
+                f"✅ Instagram’даги барча нашрлар бажарилди. "
+                f"Эълон рақами: {car_id}"
+            )
+        await callback.message.answer(
+            f"✅ Instagram нашрлари якунланди: {count}/{car['instagram_total']}."
+        )
+    await callback.answer()
 
 
 # ================= АДМИН: ЭЪЛОНЛАР РЎЙХАТИ =================
@@ -1893,17 +2888,25 @@ async def admin_edit_list(callback: CallbackQuery, state: FSMContext):
         status = {
             "pending": "кўриб чиқилмоқда",
             "published": "эълон қилинган",
-            "rejected": "рад этилган"
+            "rejected": "рад этилган",
+            "instagram_pending": "Instagram’да жойлаш кутиляпти",
+            "draft": "каналларга тарқатилмаган"
         }.get(car["status"], car["status"])
+        buttons = [InlineKeyboardButton(
+            text="Таҳрирлаш",
+            callback_data=f"edit:{car['id']}"
+        )]
+        if car["status"] == "draft":
+            buttons.append(InlineKeyboardButton(
+                text="📣 Каналларга тарқатиш",
+                callback_data=f"admin:broadcast:open:{car['id']}"
+            ))
         await callback.message.answer(
             f"✏️ Эълон №{car['id']} — {car['brand']} | "
             f"{car['year']} | {car['price']}\nҲолати: {status}",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(
-                    text="Таҳрирлаш",
-                    callback_data=f"edit:{car['id']}"
-                )]
-            ])
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[[button] for button in buttons]
+            )
         )
     await callback.answer()
 
@@ -1975,9 +2978,32 @@ async def save_edited_field(message: Message, state: FSMContext):
         return
 
     try:
+        if car["promotion_total"] == 0:
+            await message.answer(
+                f"✅ Эълон №{car_id} маълумоти янгиланди. Instagram’даги "
+                "мавжуд постни администратор қўлда янгилаши керак."
+            )
+            await state.clear()
+            return
+
         removal_errors = await delete_car_posts_from_channels(car_id)
-        channels = get_channels()
-        sent_channels, publish_errors = await publish_car_to_channels(car)
+        try:
+            selected_ids = set(
+                json.loads(car["promotion_channel_ids"] or "[]")
+            )
+        except json.JSONDecodeError:
+            selected_ids = set()
+        all_channels = get_channels()
+        channels = (
+            [
+                channel for channel in all_channels
+                if str(channel["channel_id"]) in selected_ids
+            ]
+            if selected_ids else all_channels
+        )
+        sent_channels, publish_errors = await publish_car_to_channels(
+            car, channels=channels
+        )
         errors = removal_errors + publish_errors
         if not channels:
             await message.answer(
@@ -1998,6 +3024,22 @@ async def save_edited_field(message: Message, state: FSMContext):
                 f"✅ Эълон №{car_id} таҳрирланди ва {len(channels)} та "
                 "каналга янгиланди."
             )
+        if not publish_errors and channels:
+            next_at = (
+                (datetime.now() + timedelta(days=3)).isoformat(
+                    timespec="seconds"
+                )
+                if car["promotion_total"] > 1 else None
+            )
+            update_promotion_progress(car_id, 1, next_at)
+            if car["instagram_total"] > 0:
+                update_instagram_status(car_id, "awaiting_manual")
+                await bot.send_message(
+                    ADMIN_ID,
+                    f"📸 Эълон №{car_id} маълумоти янгиланди. "
+                    "Instagram’даги постни ҳам қўлда янгиланг:",
+                    reply_markup=instagram_manual_keyboard(car_id)
+                )
     except Exception as error:
         await message.answer(
             f"Маълумот базага сақланди, лекин каналларни янгилашда "
@@ -2020,7 +3062,9 @@ async def admin_delete_list(callback: CallbackQuery, state: FSMContext):
         status = {
             "pending": "кўриб чиқилмоқда",
             "published": "эълон қилинган",
-            "rejected": "рад этилган"
+            "rejected": "рад этилган",
+            "draft": "каналларга тарқатилмаган",
+            "instagram_pending": "Instagram’да жойлаш кутиляпти"
         }.get(car["status"], car["status"])
         await callback.message.answer(
             f"🗑 Эълон №{car['id']} — {car['brand']} | "
@@ -2077,6 +3121,12 @@ async def admin_stats(callback: CallbackQuery, state: FSMContext):
         rejected = conn.execute(
             "SELECT COUNT(*) FROM cars WHERE status = 'rejected'"
         ).fetchone()[0]
+        drafts = conn.execute(
+            "SELECT COUNT(*) FROM cars WHERE status = 'draft'"
+        ).fetchone()[0]
+        instagram_pending = conn.execute(
+            "SELECT COUNT(*) FROM cars WHERE status = 'instagram_pending'"
+        ).fetchone()[0]
         today = datetime.now().strftime("%Y-%m-%d")
         today_count = conn.execute(
             "SELECT COUNT(*) FROM cars "
@@ -2089,6 +3139,8 @@ async def admin_stats(callback: CallbackQuery, state: FSMContext):
         f"🚘 Жами эълонлар: {total}\n"
         f"📥 Кўриб чиқиш керак: {pending}\n"
         f"❌ Рад этилган: {rejected}\n"
+        f"📝 Тарқатилмаган: {drafts}\n"
+        f"📸 Instagram нашри кутиляпти: {instagram_pending}\n"
         f"📅 Бугун қўшилган: {today_count}"
     )
     await callback.answer()
@@ -2101,11 +3153,110 @@ async def continue_buyer_conversation(message: Message):
         await forward_buyer_message(message, user)
 
 
+async def promotion_scheduler():
+    while True:
+        for car in get_due_promotions():
+            try:
+                channel_ids = set(
+                    json.loads(car["promotion_channel_ids"] or "[]")
+                )
+                channels = [
+                    channel for channel in get_channels()
+                    if str(channel["channel_id"]) in channel_ids
+                ]
+                if not channels:
+                    update_promotion_progress(
+                        car["id"], car["promotion_count"], None
+                    )
+                    await bot.send_message(
+                        ADMIN_ID,
+                        f"⚠️ Эълон №{car['id']} такрорий тарқатилмади: "
+                        "танланган каналлар рўйхатда йўқ. Жадвал тўхтатилди."
+                    )
+                    continue
+
+                occurrence = car["promotion_count"] + 1
+                _, errors = await publish_car_to_channels(
+                    car, channels=channels, occurrence=occurrence
+                )
+                if errors:
+                    retry_at = (
+                        datetime.now() + timedelta(minutes=15)
+                    ).isoformat(timespec="seconds")
+                    update_promotion_progress(
+                        car["id"], car["promotion_count"], retry_at
+                    )
+                    await bot.send_message(
+                        ADMIN_ID,
+                        f"⚠️ Эълон №{car['id']} ни қайта тарқатишда хато; "
+                        "15 дақиқадан кейин қайта уринилади:\n"
+                        + "\n".join(
+                            f"• {title}: {error}"
+                            for title, error in errors
+                        )
+                    )
+                    continue
+
+                count = occurrence
+                next_at = (
+                    (datetime.now() + timedelta(days=3)).isoformat(
+                        timespec="seconds"
+                    )
+                    if count < car["promotion_total"] else None
+                )
+                update_promotion_progress(car["id"], count, next_at)
+                if car["seller_user_id"]:
+                    try:
+                        await bot.send_message(
+                            car["seller_user_id"],
+                            f"✅ Эълонингиз {count}/{car['promotion_total']} "
+                            "марта Telegram каналларга тарқатилди."
+                        )
+                    except Exception as error:
+                        print(
+                            f"PROMOTION SELLER NOTICE ERROR: "
+                            f"car_id={car['id']}: {error}"
+                        )
+            except Exception as error:
+                print(
+                    f"PROMOTION SCHEDULER ERROR: car_id={car['id']}: "
+                    f"{type(error).__name__}: {error}"
+                )
+
+        for car in get_due_instagram_promotions():
+            try:
+                await bot.send_message(
+                    ADMIN_ID,
+                    f"📸 Эълон №{car['id']} ни Instagram’да "
+                    f"{car['instagram_count'] + 1}/"
+                    f"{car['instagram_total']}-нашр қилинг:",
+                    reply_markup=instagram_manual_keyboard(car["id"])
+                )
+                update_instagram_progress(
+                    car["id"], car["instagram_count"], None,
+                    "awaiting_manual"
+                )
+            except Exception as error:
+                print(
+                    f"INSTAGRAM REMINDER ERROR: car_id={car['id']}: "
+                    f"{type(error).__name__}: {error}"
+                )
+        await asyncio.sleep(60)
+
+
 # ================= ИШГА ТУШИРИШ =================
 async def main():
     init_db()
     print("AVTOON UZ BOT ISHLADI!")
-    await dp.start_polling(bot)
+    scheduler_task = asyncio.create_task(promotion_scheduler())
+    try:
+        await dp.start_polling(bot)
+    finally:
+        scheduler_task.cancel()
+        try:
+            await scheduler_task
+        except asyncio.CancelledError:
+            pass
 
 
 if __name__ == "__main__":
