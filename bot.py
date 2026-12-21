@@ -205,6 +205,16 @@ def format_car(car):
     )
 
 
+def format_seller_info(user):
+    username = f"@{user.username}" if user.username else "Username йўқ"
+    return (
+        "👤 Сотувчи:\n"
+        f"• Исм: {user.full_name}\n"
+        f"• Username: {username}\n"
+        f"• Telegram ID: {user.id}"
+    )
+
+
 def save_car(data, photos, status="published", seller_user_id=None):
     with db() as conn:
         cur = conn.execute("""
@@ -599,11 +609,41 @@ async def start(message: Message, state: FSMContext):
 
 @dp.message(Command("cancel"))
 async def cancel(message: Message, state: FSMContext):
+    data = await state.get_data()
+    data_state = await state.get_state()
+    if data_state == "AdminChat:message":
+        user_id = data.get("admin_chat_user_id")
+        if user_id:
+            delete_buyer_conversation(user_id)
+    else:
+        delete_buyer_conversation(message.from_user.id)
     await state.clear()
-    delete_buyer_conversation(message.from_user.id)
     await message.answer("❎ Амал бекор қилинди.", reply_markup=main_menu(
         message.from_user.id == ADMIN_ID
     ))
+
+
+@dp.message(
+    F.text,
+    F.text.lower().in_((
+        "cancel", "cane", "stop", "tugatish", "toxtatish",
+        "бекор", "бекор қилиш", "суҳбатни тугатиш"
+    ))
+)
+async def cancel_by_text(message: Message, state: FSMContext):
+    data = await state.get_data()
+    data_state = await state.get_state()
+    if data_state == "AdminChat:message":
+        user_id = data.get("admin_chat_user_id")
+        if user_id:
+            delete_buyer_conversation(user_id)
+    else:
+        delete_buyer_conversation(message.from_user.id)
+    await state.clear()
+    await message.answer(
+        "❎ Суҳбат тугатилди.",
+        reply_markup=main_menu(message.from_user.id == ADMIN_ID)
+    )
 
 
 @dp.message(Command("admin"))
@@ -900,7 +940,8 @@ async def start_seller_listing(message: Message, state: FSMContext):
     if not channels:
         await message.answer(
             "Ҳозирча эълон қабул қилинадиган каналлар белгиланмаган. "
-            "Администраторга мурожаат қилинг."
+            "Администраторга мурожаат қилинг.",
+            reply_markup=main_menu(message.from_user.id == ADMIN_ID)
         )
         return
 
@@ -1097,15 +1138,19 @@ async def finish_photos(message: Message, state: FSMContext):
 
     try:
         if seller_submission:
+            seller_caption = (
+                f"{format_seller_info(message.from_user)}\n\n"
+                f"{format_car(car)}"
+            )
             if len(photos) == 1:
                 await bot.send_photo(
-                    ADMIN_ID, photos[0], caption=format_car(car)
+                    ADMIN_ID, photos[0], caption=seller_caption
                 )
             else:
                 media = [
                     InputMediaPhoto(
                         media=photo,
-                        caption=format_car(car) if index == 0 else None
+                        caption=seller_caption if index == 0 else None
                     )
                     for index, photo in enumerate(photos)
                 ]
@@ -1147,7 +1192,8 @@ async def finish_photos(message: Message, state: FSMContext):
         await message.answer(
             f"❌ Эълонни юборишда хатолик:\n{error}\n\n"
             "Бот администраторда /start босилганини ва каналга пост "
-            "жойлаш ҳуқуқи борлигини текширинг."
+            "жойлаш ҳуқуқи борлигини текширинг.",
+            reply_markup=main_menu(message.from_user.id == ADMIN_ID)
         )
     await state.clear()
 
@@ -1197,10 +1243,7 @@ async def send_buyer_message(message: Message, state: FSMContext):
     car_id = data.get("car_id")
     car = get_car(car_id) if car_id else None
 
-    try:
-        await forward_buyer_message(message, user, car_id, car)
-    finally:
-        await state.clear()
+    await forward_buyer_message(message, user, car_id, car)
 
 
 async def forward_buyer_message(message: Message, user, car_id=None, car=None):
@@ -1211,8 +1254,12 @@ async def forward_buyer_message(message: Message, user, car_id=None, car=None):
             f"👤 Исм: {user.full_name}\n"
             f"🔗 Username: {username}\n"
             f"🆔 Telegram ID: {user.id}\n"
-            + (f"🚘 Эълон: №{car_id} — {car['brand']}\n" if car else "")
         )
+        if car:
+            header += (
+                f"\n🚘 Қўрилган машина эълони:\n"
+                f"{format_car(car)}\n"
+            )
         text_notification = (
             f"{header}\n💬 Хабар:\n{message.text}"
             if message.text is not None else None
@@ -1255,8 +1302,9 @@ async def forward_buyer_message(message: Message, user, car_id=None, car=None):
         save_buyer_conversation(user.id)
         await message.answer(
             "✅ Хабарингиз администраторга юборилди. Жавоб олиш учун шу ерда "
-            "ёзишни давом эттиринг. Суҳбатни тугатиш учун /cancel ни юборинг.",
-            reply_markup=main_menu(False)
+            "ёзишни давом эттиринг.\nСуҳбатни тугатиш учун "
+            "/cancel ёки «cancel» ёзинг.",
+            reply_markup=main_menu(message.from_user.id == ADMIN_ID)
         )
         print(
             f"BUYER MESSAGE OK: user_id={user.id}, "
