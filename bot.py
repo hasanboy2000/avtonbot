@@ -1031,7 +1031,8 @@ def admin_menu():
                 KeyboardButton(text="💳 Реклама ва тўлов созламалари"),
                 KeyboardButton(text="📊 Статистика")
             ],
-            [KeyboardButton(text="📝 Мижозга машина анкетасини юбориш")]
+            [KeyboardButton(text="📝 Мижозга машина анкетасини юбориш")],
+            [KeyboardButton(text="💳 Мижозга тарифларни юбориш")]
         ],
         resize_keyboard=True
     )
@@ -1263,7 +1264,8 @@ ADMIN_MENU_ACTIONS = {
     "⏰ Қайта реклама навбатлари",
     "💳 Реклама ва тўлов созламалари",
     "📊 Статистика",
-    "📝 Мижозга машина анкетасини юбориш"
+    "📝 Мижозга машина анкетасини юбориш",
+    "💳 Мижозга тарифларни юбориш"
 }
 
 
@@ -1271,6 +1273,18 @@ ADMIN_MENU_ACTIONS = {
 async def route_menu_action(message: Message, state: FSMContext):
     if message.text in ADMIN_MENU_ACTIONS:
         if is_admin(message.from_user.id):
+            if await state.get_state() in {
+                ChannelForm.identifier.state,
+                ChannelForm.invite_link.state,
+                ChannelForm.private_post.state,
+                ChannelForm.confirm.state
+            }:
+                await message.answer(
+                    "⚠️ Канал ҳали уланмаган. Жорий қадамни тугатинг; "
+                    "ёпиқ канал бўлса, постни ботга forward қилиб, "
+                    "кейин тасдиқланг. Бекор қилиш учун /cancel юборинг."
+                )
+                return
             await route_admin_menu_action(message, state)
         return
     if (
@@ -1293,30 +1307,23 @@ async def route_menu_action(message: Message, state: FSMContext):
 
 async def route_admin_menu_action(message: Message, state: FSMContext):
     if message.text == "📝 Мижозга машина анкетасини юбориш":
-        data = await state.get_data()
-        user_id = data.get("admin_chat_user_id")
-        if not user_id or not has_buyer_conversation(user_id):
-            await message.answer(
-                "❗ Аввал «📩 Харидор мурожаатлари»дан мижозни танланг."
-            )
-            return
-
-        try:
-            await bot.send_message(user_id, customer_car_request_text())
-        except Exception as error:
-            print(
-                f"CUSTOMER CAR FORM DELIVERY ERROR: user_id={user_id}: "
-                f"{type(error).__name__}: {error}"
-            )
-            await message.answer(
-                f"❌ Анкета мижозга юборилмади: {error}"
-            )
-            return
-
-        await message.answer(
-            f"✅ Машина анкетаси {user_id} рақамли мижозга юборилди. "
+        await send_admin_text_to_selected_buyer(
+            message,
+            state,
+            customer_car_request_text(),
+            "Машина анкетаси юборилди.",
             "Мижоз жавоблари сизга келади. Маълумотларни "
             "«➕ Эълон қўшиш» орқали киритиб, канал ва гуруҳларни танланг."
+        )
+        return
+    if message.text == "💳 Мижозга тарифларни юбориш":
+        await send_admin_text_to_selected_buyer(
+            message,
+            state,
+            ad_offer_text()
+            + "\n\n📩 Қайси тарифни танлаганингизни шу чатда ёзинг.",
+            "Тарифлар юборилди.",
+            ""
         )
         return
 
@@ -1330,6 +1337,35 @@ async def route_admin_menu_action(message: Message, state: FSMContext):
         "📊 Статистика": show_admin_stats
     }
     await handlers[message.text](message, state)
+
+
+async def send_admin_text_to_selected_buyer(
+    message: Message, state: FSMContext, text: str,
+    success_text: str, followup_text: str
+):
+    data = await state.get_data()
+    user_id = data.get("admin_chat_user_id")
+    if not user_id or not has_buyer_conversation(user_id):
+        await message.answer(
+            "❗ Аввал «📩 Харидор мурожаатлари»дан мижозни танланг."
+        )
+        return
+
+    try:
+        await bot.send_message(user_id, text)
+    except Exception as error:
+        print(
+            f"ADMIN CUSTOMER MESSAGE ERROR: user_id={user_id}: "
+            f"{type(error).__name__}: {error}"
+        )
+        await message.answer(
+            f"❌ Хабар мижозга юборилмади: {error}"
+        )
+        return
+
+    await message.answer(
+        f"✅ {success_text} {user_id} рақамли мижозга. {followup_text}"
+    )
 
 
 # ================= УМУМИЙ БУЙРУҚЛАР =================
@@ -1824,9 +1860,11 @@ async def save_channel(message: Message, state: FSMContext):
         )
         await state.set_state(ChannelForm.private_post)
         await message.answer(
-            "✅ Ёпиқ канал ҳаволаси қабул қилинди.\n"
-            "Энди ёпиқ каналдан бирор постни шу ботга forward қилинг. "
-            "Бот ўша каналга администратор қилиб қўшилган бўлиши шарт."
+            "🔗 Ёпиқ канал ҳаволаси қабул қилинди, лекин канал ҳали "
+            "уланмади ва эълон тарқатиш рўйхатида кўринмайди.\n"
+            "1) Ботни каналга пост ёзиш ҳуқуқи билан администратор қилинг.\n"
+            "2) Ёпиқ каналдан бирор постни шу ботга forward қилинг.\n"
+            "3) Канал маълумотларини текшириб, «Канални қўшиш»ни босинг."
         )
         return
 
