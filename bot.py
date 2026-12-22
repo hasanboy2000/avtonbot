@@ -900,10 +900,7 @@ class AdminSettings(StatesGroup):
 # ================= КЛАВИАТУРАЛАР =================
 def main_menu(is_admin=False, include_admin_entry=False):
     if is_admin:
-        rows = [
-            [KeyboardButton(text="⚙️ Администратор панели")],
-            [KeyboardButton(text="↩️ Орқага қайтиш")]
-        ]
+        return admin_menu()
     else:
         rows = [
             [KeyboardButton(text="🔍 Машина қидириш")],
@@ -929,18 +926,19 @@ def contact_prompt_keyboard():
 
 
 def admin_menu():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📥 Сотувчилар юборган эълонлар", callback_data="admin:pending")],
-        [InlineKeyboardButton(text="📢 Барча машина эълонлари", callback_data="admin:catalog")],
-        [InlineKeyboardButton(text="➕ Эълон қўшиш", callback_data="admin:add")],
-        [InlineKeyboardButton(text="✏️ Эълонни таҳрирлаш", callback_data="admin:editlist")],
-        [InlineKeyboardButton(text="🗑 Эълонни ўчириш", callback_data="admin:deletelist")],
-        [InlineKeyboardButton(text="📣 Каналларни бошқариш", callback_data="admin:channels")],
-        [InlineKeyboardButton(text="➕ Канал қўшиш", callback_data="admin:channel:add")],
-        [InlineKeyboardButton(text="💳 Реклама ва тўлов созламалари", callback_data="admin:settings")],
-        [InlineKeyboardButton(text="📩 Харидор мурожаатлари", callback_data="admin:buyers")],
-        [InlineKeyboardButton(text="📊 Статистика", callback_data="admin:stats")]
-    ])
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text="📥 Сотувчилар юборган эълонлар")],
+            [KeyboardButton(text="➕ Эълон қўшиш")],
+            [KeyboardButton(text="➕ Канал қўшиш")],
+            [
+                KeyboardButton(text="💳 Реклама ва тўлов созламалари"),
+                KeyboardButton(text="📊 Статистика")
+            ],
+            [KeyboardButton(text="↩️ Орқага қайтиш")]
+        ],
+        resize_keyboard=True
+    )
 
 
 def admin_back_keyboard():
@@ -1138,9 +1136,21 @@ MENU_ACTIONS = {
     "⚙️ Администратор панели"
 }
 
+ADMIN_MENU_ACTIONS = {
+    "📥 Сотувчилар юборган эълонлар",
+    "➕ Эълон қўшиш",
+    "➕ Канал қўшиш",
+    "💳 Реклама ва тўлов созламалари",
+    "📊 Статистика"
+}
 
-@dp.message(F.text.in_(MENU_ACTIONS))
+
+@dp.message(F.text.in_(MENU_ACTIONS | ADMIN_MENU_ACTIONS))
 async def route_menu_action(message: Message, state: FSMContext):
+    if message.text in ADMIN_MENU_ACTIONS:
+        if is_admin(message.from_user.id):
+            await route_admin_menu_action(message, state)
+        return
     if (
         is_admin(message.from_user.id)
         and message.text in {"📞 Администраторга ёзиш", "🚘 Машина сотиш"}
@@ -1155,6 +1165,17 @@ async def route_menu_action(message: Message, state: FSMContext):
         "🚘 Машина сотиш": start_seller_listing,
         "📋 Менинг эълонларим": show_seller_listings,
         "⚙️ Администратор панели": open_admin_panel
+    }
+    await handlers[message.text](message, state)
+
+
+async def route_admin_menu_action(message: Message, state: FSMContext):
+    handlers = {
+        "📥 Сотувчилар юборган эълонлар": show_admin_pending,
+        "➕ Эълон қўшиш": start_admin_car,
+        "➕ Канал қўшиш": start_admin_channel,
+        "💳 Реклама ва тўлов созламалари": show_admin_settings,
+        "📊 Статистика": show_admin_stats
     }
     await handlers[message.text](message, state)
 
@@ -1214,11 +1235,7 @@ async def cancel_by_text(message: Message, state: FSMContext):
 
 @dp.message(F.text == "↩️ Орқага қайтиш", F.from_user.id.in_(ADMIN_IDS))
 async def admin_back_to_admin_menu(message: Message, state: FSMContext):
-    await state.clear()
-    await message.answer(
-        "↩️ Администратор менюсига қайтдингиз.",
-        reply_markup=main_menu(is_admin=True)
-    )
+    await send_admin_panel(message, state)
 
 
 @dp.message(Command("admin"))
@@ -1233,10 +1250,9 @@ async def admin_command(message: Message, state: FSMContext):
 async def send_admin_panel(message: Message, state: FSMContext):
     await state.clear()
     await message.answer(
-        "⚙️ Администратор панели:",
-        reply_markup=main_menu(is_admin=True)
+        "⚙️ Администратор панели: бўлимни танланг.",
+        reply_markup=admin_menu()
     )
-    await message.answer("Бўлимни танланг:", reply_markup=admin_menu())
 
 
 @dp.message(F.text == "⚙️ Администратор панели")
@@ -1260,6 +1276,11 @@ async def admin_ad_settings(callback: CallbackQuery, state: FSMContext):
     if not is_admin(callback.from_user.id):
         await callback.answer("Рухсат йўқ.", show_alert=True)
         return
+    await show_admin_settings(callback.message, state)
+    await callback.answer()
+
+
+async def show_admin_settings(message: Message, state: FSMContext):
     await state.clear()
     card_number = get_setting("payment_card_number")
     card_state = (
@@ -1282,8 +1303,7 @@ async def admin_ad_settings(callback: CallbackQuery, state: FSMContext):
             )
         )
     )
-    await callback.message.answer(text, reply_markup=admin_settings_keyboard())
-    await callback.answer()
+    await message.answer(text, reply_markup=admin_settings_keyboard())
 
 
 @dp.callback_query(F.data.startswith("admin:setting:"))
@@ -1376,19 +1396,23 @@ async def admin_pending_list(callback: CallbackQuery, state: FSMContext):
     if not is_admin(callback.from_user.id):
         await callback.answer("Рухсат йўқ.", show_alert=True)
         return
+    await show_admin_pending(callback.message, state)
+    await callback.answer()
+
+
+async def show_admin_pending(message: Message, state: FSMContext):
     await state.clear()
 
     cars = get_pending_cars()
     instagram_cars = get_pending_instagram_cars()
     if not cars and not instagram_cars:
-        await callback.message.answer(
+        await message.answer(
             "📥 Кўриб чиқиш учун янги эълон йўқ.",
             reply_markup=admin_back_keyboard()
         )
-        await callback.answer()
         return
 
-    await callback.message.answer(
+    await message.answer(
         f"📥 Тўлов/эълон текшируви: {len(cars)} та; "
         f"Instagram’да жойлаш керак: {len(instagram_cars)} та."
     )
@@ -1412,13 +1436,13 @@ async def admin_pending_list(callback: CallbackQuery, state: FSMContext):
         photos = json.loads(car["photos"] or "[]")
         if photos:
             await bot.send_photo(
-                callback.message.chat.id,
+                message.chat.id,
                 photos[0],
                 caption=caption,
                 reply_markup=seller_review_keyboard(car["id"])
             )
         else:
-            await callback.message.answer(
+            await message.answer(
                 caption, reply_markup=seller_review_keyboard(car["id"])
             )
         if car["payment_receipt_file_id"]:
@@ -1428,26 +1452,25 @@ async def admin_pending_list(callback: CallbackQuery, state: FSMContext):
             )
             if car["payment_receipt_type"] == "photo":
                 await bot.send_photo(
-                    callback.message.chat.id,
+                    message.chat.id,
                     car["payment_receipt_file_id"],
                     caption=receipt_caption
                 )
             else:
                 await bot.send_document(
-                    callback.message.chat.id,
+                    message.chat.id,
                     car["payment_receipt_file_id"],
                     caption=receipt_caption
                 )
     for car in instagram_cars:
         package = AD_PACKAGE_DETAILS.get(car["ad_package"])
         platform, total, _ = package or ("Instagram", 1, "")
-        await callback.message.answer(
+        await message.answer(
             f"📸 Instagram’да жойлаш керак: эълон №{car['id']}\n"
             f"Тариф: {platform}, {total} марта\n\n"
             f"{format_car(car)}",
             reply_markup=instagram_manual_keyboard(car["id"])
         )
-    await callback.answer()
 
 
 @dp.callback_query(F.data == "admin:channels")
@@ -1474,9 +1497,14 @@ async def admin_add_channel(callback: CallbackQuery, state: FSMContext):
     if not is_admin(callback.from_user.id):
         await callback.answer("Рухсат йўқ.", show_alert=True)
         return
+    await start_admin_channel(callback.message, state)
+    await callback.answer()
+
+
+async def start_admin_channel(message: Message, state: FSMContext):
     await state.clear()
     await state.set_state(ChannelForm.identifier)
-    await callback.message.answer(
+    await message.answer(
         "Обуначилар сонига чеклов йўқ.\n"
         "Очиқ канал ёки гуруҳ ҳаволасини (https://t.me/kanal) ёки ёпиқ "
         "канал/гуруҳ таклиф ҳаволасини (https://t.me/+...) юборинг.\n"
@@ -1485,7 +1513,6 @@ async def admin_add_channel(callback: CallbackQuery, state: FSMContext):
         "Ботда хабар юбориш ҳуқуқи бўлиши шарт.",
         reply_markup=admin_back_keyboard()
     )
-    await callback.answer()
 
 
 def parse_private_channel_invite_link(value):
@@ -1784,14 +1811,18 @@ async def admin_add_callback(callback: CallbackQuery, state: FSMContext):
     if not is_admin(callback.from_user.id):
         await callback.answer("Рухсат йўқ.", show_alert=True)
         return
+    await start_admin_car(callback.message, state)
+    await callback.answer()
+
+
+async def start_admin_car(message: Message, state: FSMContext):
     await state.clear()
     await state.update_data(seller_submission=False)
     await start_car_form(
-        callback.message,
+        message,
         state,
         reply_markup=admin_back_keyboard()
     )
-    await callback.answer()
 
 
 async def find_unsubscribed_channels(channels, user_id):
@@ -3513,6 +3544,11 @@ async def admin_stats(callback: CallbackQuery, state: FSMContext):
     if not is_admin(callback.from_user.id):
         await callback.answer("Рухсат йўқ.", show_alert=True)
         return
+    await show_admin_stats(callback.message, state)
+    await callback.answer()
+
+
+async def show_admin_stats(message: Message, state: FSMContext):
     await state.clear()
     with db() as conn:
         total = conn.execute(
@@ -3537,7 +3573,7 @@ async def admin_stats(callback: CallbackQuery, state: FSMContext):
             (today + "%",)
         ).fetchone()[0]
 
-    await callback.message.answer(
+    await message.answer(
         "📊 AVTOON СТАТИСТИКАСИ\n\n"
         f"🚘 Жами эълонлар: {total}\n"
         f"📥 Кўриб чиқиш керак: {pending}\n"
@@ -3547,7 +3583,6 @@ async def admin_stats(callback: CallbackQuery, state: FSMContext):
         f"📅 Бугун қўшилган: {today_count}",
         reply_markup=admin_back_keyboard()
     )
-    await callback.answer()
 
 
 @dp.message(
