@@ -1031,7 +1031,7 @@ def admin_menu():
                 KeyboardButton(text="💳 Реклама ва тўлов созламалари"),
                 KeyboardButton(text="📊 Статистика")
             ],
-            [KeyboardButton(text="↩️ Орқага қайтиш")]
+            [KeyboardButton(text="📝 Мижозга машина анкетасини юбориш")]
         ],
         resize_keyboard=True
     )
@@ -1262,7 +1262,8 @@ ADMIN_MENU_ACTIONS = {
     "📩 Харидор мурожаатлари",
     "⏰ Қайта реклама навбатлари",
     "💳 Реклама ва тўлов созламалари",
-    "📊 Статистика"
+    "📊 Статистика",
+    "📝 Мижозга машина анкетасини юбориш"
 }
 
 
@@ -1291,6 +1292,34 @@ async def route_menu_action(message: Message, state: FSMContext):
 
 
 async def route_admin_menu_action(message: Message, state: FSMContext):
+    if message.text == "📝 Мижозга машина анкетасини юбориш":
+        data = await state.get_data()
+        user_id = data.get("admin_chat_user_id")
+        if not user_id or not has_buyer_conversation(user_id):
+            await message.answer(
+                "❗ Аввал «📩 Харидор мурожаатлари»дан мижозни танланг."
+            )
+            return
+
+        try:
+            await bot.send_message(user_id, customer_car_request_text())
+        except Exception as error:
+            print(
+                f"CUSTOMER CAR FORM DELIVERY ERROR: user_id={user_id}: "
+                f"{type(error).__name__}: {error}"
+            )
+            await message.answer(
+                f"❌ Анкета мижозга юборилмади: {error}"
+            )
+            return
+
+        await message.answer(
+            f"✅ Машина анкетаси {user_id} рақамли мижозга юборилди. "
+            "Мижоз жавоблари сизга келади. Маълумотларни "
+            "«➕ Эълон қўшиш» орқали киритиб, канал ва гуруҳларни танланг."
+        )
+        return
+
     handlers = {
         "📥 Сотувчилар юборган эълонлар": show_admin_pending,
         "➕ Эълон қўшиш": start_admin_car,
@@ -2017,6 +2046,16 @@ def car_form_checklist():
         f"✅ Расм (1 тадан {MAX_PHOTOS} тагача)\n"
         "✅ Модель\n✅ Позиция\n✅ Краска\n✅ Ранги\n✅ Йили\n"
         "✅ Пробег\n✅ Ёқилғи\n✅ Нархи\n✅ Телефон\n✅ Вилоят"
+    )
+
+
+def customer_car_request_text():
+    return (
+        f"{car_form_checklist()}\n\n"
+        "📸 1-қадам: 1–5 та расмни битта альбом қилиб юборинг.\n"
+        "📝 Қолган маълумотларни шу тартибда, алоҳида хабарларда "
+        "ёки битта хабарда юборинг. Администратор маълумотларни "
+        "текшириб, эълон тайёрлайди."
     )
 
 
