@@ -32,7 +32,7 @@ def is_admin(user_id):
 
 
 CHANNEL_ID = "@UZ_GM_onlayn"
-ADMIN_CONTACT_URL = "https://t.me/Hasanboy_1317"
+ADMIN_CONTACT_URL = "https://t.me/Xjdbsbdbsjdbdj"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.getenv("DB_PATH", "avtoon.db")
 DB_NAME = DB_PATH if os.path.isabs(DB_PATH) else os.path.join(BASE_DIR, DB_PATH)
