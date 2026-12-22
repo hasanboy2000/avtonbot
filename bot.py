@@ -46,6 +46,10 @@ DEFAULT_APP_SETTINGS = {
     "price_placement_3": "70000",
     "price_placement_5_vip": "100000",
     "region_channel_url": "",
+    "success_story_channel_url": (
+        f"https://t.me/{CHANNEL_ID[1:]}"
+        if CHANNEL_ID.startswith("@") else ""
+    ),
     "payment_card_number": "",
     "payment_card_holder": ""
 }
@@ -217,6 +221,25 @@ def init_db():
                 message_ids TEXT NOT NULL,
                 posted_at TEXT NOT NULL,
                 PRIMARY KEY (car_id, occurrence, channel_id)
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS customer_success_posts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                car_id INTEGER NOT NULL,
+                photos TEXT NOT NULL,
+                caption TEXT NOT NULL,
+                destinations TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending'
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS customer_success_deliveries (
+                post_id INTEGER NOT NULL,
+                channel_id TEXT NOT NULL,
+                message_ids TEXT NOT NULL,
+                PRIMARY KEY (post_id, channel_id)
             )
         """)
         conn.execute("""
@@ -555,6 +578,66 @@ def save_promotion_post(car_id, occurrence, channel_id, message_ids):
                 car_id, occurrence, str(channel_id), json.dumps(message_ids),
                 datetime.now().isoformat(timespec="seconds")
             )
+        )
+
+
+def create_customer_success_post(car_id, photos, caption, channels):
+    destinations = [
+        {
+            "channel_id": str(channel["channel_id"]),
+            "title": channel["title"]
+        }
+        for channel in channels
+    ]
+    with db() as conn:
+        cursor = conn.execute(
+            "INSERT INTO customer_success_posts "
+            "(car_id, photos, caption, destinations, created_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                car_id, json.dumps(photos), caption,
+                json.dumps(destinations),
+                datetime.now().isoformat(timespec="seconds")
+            )
+        )
+        return cursor.lastrowid
+
+
+def get_customer_success_post(post_id):
+    with db() as conn:
+        return conn.execute(
+            "SELECT * FROM customer_success_posts WHERE id = ?",
+            (post_id,)
+        ).fetchone()
+
+
+def get_customer_success_deliveries(post_id):
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT channel_id, message_ids "
+            "FROM customer_success_deliveries WHERE post_id = ?",
+            (post_id,)
+        ).fetchall()
+    return {
+        row["channel_id"]: json.loads(row["message_ids"])
+        for row in rows
+    }
+
+
+def save_customer_success_delivery(post_id, channel_id, message_ids):
+    with db() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO customer_success_deliveries "
+            "(post_id, channel_id, message_ids) VALUES (?, ?, ?)",
+            (post_id, str(channel_id), json.dumps(message_ids))
+        )
+
+
+def update_customer_success_post_status(post_id, status):
+    with db() as conn:
+        conn.execute(
+            "UPDATE customer_success_posts SET status = ? WHERE id = ?",
+            (status, post_id)
         )
 
 
@@ -994,6 +1077,13 @@ class AdminSettings(StatesGroup):
     value = State()
 
 
+class CustomerSuccessPost(StatesGroup):
+    photos = State()
+    outcome = State()
+    payment = State()
+    details = State()
+
+
 # ================= КЛАВИАТУРАЛАР =================
 def main_menu(is_admin=False, include_admin_entry=False):
     if is_admin:
@@ -1180,6 +1270,7 @@ SETTING_LABELS = {
     "price_placement_5_vip": "5 марталик VIP жойлаш нархи",
     "instagram_page_url": "Instagram саҳифа ҳаволаси",
     "region_channel_url": "Вилоятлар канали ҳаволаси",
+    "success_story_channel_url": "Сотув постидаги Telegram канал ҳаволаси",
     "payment_card_number": "Тўлов картаси рақами",
     "payment_card_holder": "Карта эгаси"
 }
@@ -1228,6 +1319,54 @@ def admin_broadcast_keyboard(car_id, channels, selected):
         *admin_back_keyboard().inline_keyboard
     ])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def customer_success_prompt_keyboard(car_id):
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(
+            text="✅ Ҳа, натижа пости тайёрлаш",
+            callback_data=f"admin:success:start:{car_id}"
+        ),
+        InlineKeyboardButton(
+            text="⏭ Йўқ",
+            callback_data=f"admin:success:skip:{car_id}"
+        )
+    ]])
+
+
+def customer_success_outcome_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text="🚘 Машина сотилди",
+            callback_data="admin:success:outcome:sold"
+        )],
+        [InlineKeyboardButton(
+            text="🛒 Машина сотиб олинди",
+            callback_data="admin:success:outcome:bought"
+        )]
+    ])
+
+
+def customer_success_payment_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(
+            text="💵 Нақдга",
+            callback_data="admin:success:payment:cash"
+        ),
+        InlineKeyboardButton(
+            text="🗓 Бўлиб тўлаш",
+            callback_data="admin:success:payment:installments"
+        )
+    ]])
+
+
+def customer_success_retry_keyboard(post_id):
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(
+            text="🔁 Хатоларни қайта уриниш",
+            callback_data=f"admin:success:retry:{post_id}"
+        )
+    ]])
 
 
 def promotion_review_keyboard(car_id):
@@ -1282,9 +1421,25 @@ ADMIN_MENU_ACTIONS = {
 
 @dp.message(F.text.in_(MENU_ACTIONS | ADMIN_MENU_ACTIONS))
 async def route_menu_action(message: Message, state: FSMContext):
+    current_state = await state.get_state()
+    if (
+        is_admin(message.from_user.id)
+        and current_state in {
+            CustomerSuccessPost.photos.state,
+            CustomerSuccessPost.outcome.state,
+            CustomerSuccessPost.payment.state,
+            CustomerSuccessPost.details.state
+        }
+    ):
+        await message.answer(
+            "⚠️ Аввал натижа постини якунланг ёки бекор қилиш учун "
+            "/cancel юборинг."
+        )
+        return
+
     if message.text in ADMIN_MENU_ACTIONS:
         if is_admin(message.from_user.id):
-            if await state.get_state() in {
+            if current_state in {
                 ChannelForm.identifier.state,
                 ChannelForm.invite_link.state,
                 ChannelForm.private_post.state,
@@ -1511,6 +1666,8 @@ async def show_admin_settings(message: Message, state: FSMContext):
         f"Instagram: {get_setting('instagram_page_url')}\n"
         f"Вилоятлар канали: "
         f"{get_setting('region_channel_url') or 'созланмаган'}\n"
+        f"Сотув пости канали: "
+        f"{get_setting('success_story_channel_url') or 'созланмаган'}\n"
         f"Карта: {card_state}\n"
         f"Карта эгаси: {get_setting('payment_card_holder') or 'созланмаган'}\n\n"
         + "\n".join(
@@ -1541,6 +1698,11 @@ async def admin_edit_setting(callback: CallbackQuery, state: FSMContext):
         prompt = (
             "“Машина савдо бозори” Telegram канали ҳаволасини юборинг "
             "(масалан https://t.me/kanal):"
+        )
+    elif key == "success_story_channel_url":
+        prompt = (
+            "Сотув натижаси пости остида кўрсатиладиган Telegram "
+            "канали ҳаволасини юборинг (масалан https://t.me/kanal):"
         )
     elif key.startswith("price_"):
         prompt = (
@@ -1573,18 +1735,21 @@ async def save_admin_setting(message: Message, state: FSMContext):
             await message.answer("❗ 0 дан катта бутун сон киритинг.")
             return
         value = str(int(value))
-    elif key in {"instagram_page_url", "region_channel_url"}:
+    elif key in {
+        "instagram_page_url", "region_channel_url",
+        "success_story_channel_url"
+    }:
         url = value if "://" in value else f"https://{value}"
         parsed = urlparse(url)
         expected_host = (
             {"t.me", "www.t.me", "telegram.me", "www.telegram.me"}
-            if key == "region_channel_url"
+            if key in {"region_channel_url", "success_story_channel_url"}
             else {"instagram.com", "www.instagram.com"}
         )
         if parsed.scheme != "https" or parsed.netloc.lower() not in expected_host:
             await message.answer(
-                "❗ Вилоятлар учун https://t.me/... ёки Instagram "
-                "учун https://instagram.com/... ҳаволасини юборинг."
+                "❗ Telegram каналлари учун https://t.me/... ёки "
+                "Instagram учун https://instagram.com/... ҳаволасини юборинг."
             )
             return
         value = url
@@ -2747,7 +2912,10 @@ async def admin_broadcast_action(
         await callback.message.edit_reply_markup(reply_markup=None)
         await callback.message.answer(
             f"✅ Эълон №{car_id} {len(selected_channels)} та танланган каналга "
-            "тарқатилди."
+            "тарқатилди.\n\n"
+            "Мижоз билан битим якунландими? Қўшимча сотув/харид "
+            "натижаси пости тайёрлаймизми?",
+            reply_markup=customer_success_prompt_keyboard(car_id)
         )
         await callback.answer("Эълон тарқатилди.")
         return
@@ -2760,6 +2928,338 @@ async def admin_broadcast_action(
         reply_markup=admin_broadcast_keyboard(car_id, channels, selected)
     )
     await callback.answer("Танлов янгиланди.")
+
+
+async def publish_customer_success_post(post_id: int, report_message: Message):
+    post = get_customer_success_post(post_id)
+    if not post:
+        await report_message.answer("❌ Натижа пости топилмади.")
+        return
+
+    try:
+        photos = json.loads(post["photos"])
+        destinations = json.loads(post["destinations"])
+        delivered = get_customer_success_deliveries(post_id)
+    except (TypeError, json.JSONDecodeError) as error:
+        update_customer_success_post_status(post_id, "failed")
+        await report_message.answer(
+            f"❌ Натижа пости маълумотини ўқиб бўлмади: {error}"
+        )
+        return
+
+    if not 1 <= len(photos) <= 5 or not destinations:
+        update_customer_success_post_status(post_id, "failed")
+        await report_message.answer(
+            "❌ Натижа постида расм ёки юбориш учун каналлар йўқ."
+        )
+        return
+
+    failures = []
+    for destination in destinations:
+        channel_id = destination["channel_id"]
+        if channel_id in delivered:
+            continue
+        try:
+            if len(photos) == 1:
+                result = await bot.send_photo(
+                    chat_id=channel_id,
+                    photo=photos[0],
+                    caption=post["caption"]
+                )
+                message_ids = [result.message_id]
+            else:
+                media = [
+                    InputMediaPhoto(
+                        media=file_id,
+                        caption=post["caption"] if index == 0 else None
+                    )
+                    for index, file_id in enumerate(photos)
+                ]
+                result = await bot.send_media_group(
+                    chat_id=channel_id, media=media
+                )
+                message_ids = [item.message_id for item in result]
+            save_customer_success_delivery(
+                post_id, channel_id, message_ids
+            )
+            delivered[channel_id] = message_ids
+        except Exception as error:
+            failures.append((destination["title"], str(error)))
+
+    if failures:
+        update_customer_success_post_status(post_id, "partial")
+        await report_message.answer(
+            f"⚠️ Натижа пости {len(delivered)}/{len(destinations)} та "
+            "каналга юборилди. Хатолар:\n"
+            + "\n".join(
+                f"• {title}: {error}" for title, error in failures
+            ),
+            reply_markup=customer_success_retry_keyboard(post_id)
+        )
+        return
+
+    update_customer_success_post_status(post_id, "published")
+    await report_message.answer(
+        f"✅ Натижа пости барча {len(destinations)} та уланган "
+        "канал ва гуруҳга юборилди."
+    )
+
+
+async def finish_customer_success_post(
+    message: Message, state: FSMContext, details: str
+):
+    data = await state.get_data()
+    car_id = data.get("success_story_car_id")
+    photos = data.get("success_story_photos", [])
+    outcome = data.get("success_story_outcome")
+    payment = data.get("success_story_payment")
+    car = get_car(car_id) if car_id else None
+    if not car or car["status"] != "published":
+        await state.clear()
+        await message.answer(
+            "❌ Асосий эълон топилмади. Натижа пости яратилмади."
+        )
+        return
+    if (
+        not 1 <= len(photos) <= 5
+        or outcome not in {"sold", "bought"}
+        or payment not in {"cash", "installments"}
+    ):
+        await message.answer(
+            "❌ Расмлар ёки натижа маълумоти тўлиқ эмас. "
+            "Илтимос, администратор панели орқали қайта бошланг."
+        )
+        await state.clear()
+        return
+
+    channels = get_channels()
+    if not channels:
+        await message.answer(
+            "❌ Уланган канал ёки гуруҳ йўқ. Натижа пости яратилмади."
+        )
+        await state.clear()
+        return
+
+    channel_url = (get_setting("success_story_channel_url") or "").strip()
+    if not channel_url:
+        await message.answer(
+            "❌ Сотув постидаги Telegram канал ҳаволаси созланмаган. "
+            "Администратор панелида ҳаволани киритинг."
+        )
+        await state.clear()
+        return
+
+    outcome_text = (
+        "машина сотилди" if outcome == "sold" else "машина сотиб олинди"
+    )
+    payment_text = (
+        "Нақдга" if payment == "cash" else "Бўлиб тўлаш"
+    )
+    caption = (
+        f"🎉 Яна бир {outcome_text}!\n\n"
+        f"🚘 Модель: {car['brand']}\n"
+        f"📅 Йили: {car['year']}\n"
+        f"💰 Нарх: {car['price']}\n"
+        f"💳 Тўлов: {payment_text}\n"
+        f"📍 Манзил: {car['location']}"
+    )
+    details = details.strip()
+    if details:
+        caption += f"\n\nℹ️ Қўшимча маълумот: {details}"
+    caption += f"\n\n📢 Каналимиз: {channel_url}"
+    if len(caption) > 1024:
+        await message.answer(
+            "❌ Матн расм билан юбориш учун жуда узун. "
+            "Қисқароқ маълумот киритинг."
+        )
+        return
+
+    post_id = create_customer_success_post(
+        car_id, photos, caption, channels
+    )
+    await state.clear()
+    await message.answer("⏳ Натижа пости каналларга юборилмоқда…")
+    await publish_customer_success_post(post_id, message)
+
+
+@dp.callback_query(F.data.startswith("admin:success:"))
+async def customer_success_action(
+    callback: CallbackQuery, state: FSMContext
+):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("Рухсат йўқ.", show_alert=True)
+        return
+
+    parts = callback.data.split(":")
+    if len(parts) < 4:
+        await callback.answer("Амал маълумоти нотўғри.", show_alert=True)
+        return
+
+    action = parts[2]
+    if action in {"start", "skip"}:
+        try:
+            car_id = int(parts[3])
+        except ValueError:
+            await callback.answer("Эълон рақами нотўғри.", show_alert=True)
+            return
+        if action == "skip":
+            await callback.message.edit_reply_markup(reply_markup=None)
+            await callback.answer("Натижа пости ўтказиб юборилди.")
+            return
+
+        car = get_car(car_id)
+        if not car or car["status"] != "published":
+            await callback.answer(
+                "Эълон топилмади ёки ҳали тарқатилмаган.",
+                show_alert=True
+            )
+            return
+        await state.clear()
+        await state.update_data(
+            success_story_car_id=car_id,
+            success_story_photos=[]
+        )
+        await state.set_state(CustomerSuccessPost.photos)
+        await callback.message.edit_reply_markup(reply_markup=None)
+        await callback.message.answer(
+            f"📸 Эълон №{car_id} учун натижа постидаги 1–5 та расмни "
+            "юборинг. Барча расмларни юборгач /done босинг. "
+            "Бекор қилиш учун /cancel."
+        )
+        await callback.answer()
+        return
+
+    if action == "outcome":
+        if await state.get_state() != CustomerSuccessPost.outcome.state:
+            await callback.answer(
+                "Натижа пости сессияси топилмади.", show_alert=True
+            )
+            return
+        outcome = parts[3]
+        if outcome not in {"sold", "bought"}:
+            await callback.answer("Танлов нотўғри.", show_alert=True)
+            return
+        await state.update_data(success_story_outcome=outcome)
+        await state.set_state(CustomerSuccessPost.payment)
+        await callback.message.answer(
+            "💳 Тўлов турини танланг:",
+            reply_markup=customer_success_payment_keyboard()
+        )
+        await callback.answer()
+        return
+
+    if action == "payment":
+        if await state.get_state() != CustomerSuccessPost.payment.state:
+            await callback.answer(
+                "Натижа пости сессияси топилмади.", show_alert=True
+            )
+            return
+        payment = parts[3]
+        if payment not in {"cash", "installments"}:
+            await callback.answer("Танлов нотўғри.", show_alert=True)
+            return
+        await state.update_data(success_story_payment=payment)
+        await state.set_state(CustomerSuccessPost.details)
+        await callback.message.answer(
+            "✍️ Харидор/сотув ҳақида қўшимча маълумот киритинг. "
+            "Керак бўлмаса /skip юборинг."
+        )
+        await callback.answer()
+        return
+
+    if action == "retry":
+        try:
+            post_id = int(parts[3])
+        except ValueError:
+            await callback.answer("Пост рақами нотўғри.", show_alert=True)
+            return
+        await callback.answer("Юбориш қайта бошланди.")
+        await publish_customer_success_post(post_id, callback.message)
+        return
+
+    await callback.answer("Амал топилмади.", show_alert=True)
+
+
+@dp.message(
+    CustomerSuccessPost.photos,
+    Command("done"),
+    F.from_user.id.in_(ADMIN_IDS)
+)
+async def finish_customer_success_photos(
+    message: Message, state: FSMContext
+):
+    chat_id = message.chat.id
+    lock = photo_collection_locks.setdefault(chat_id, asyncio.Lock())
+    async with lock:
+        data = await state.get_data()
+        photos = data.get("success_story_photos", [])
+        if not photos:
+            await message.answer("❌ Аввал камида битта расм юборинг.")
+            return
+        await state.set_state(CustomerSuccessPost.outcome)
+    await message.answer(
+        "Натижани танланг:",
+        reply_markup=customer_success_outcome_keyboard()
+    )
+
+
+@dp.message(
+    CustomerSuccessPost.photos,
+    F.photo,
+    F.from_user.id.in_(ADMIN_IDS)
+)
+async def collect_customer_success_photo(
+    message: Message, state: FSMContext
+):
+    chat_id = message.chat.id
+    lock = photo_collection_locks.setdefault(chat_id, asyncio.Lock())
+    async with lock:
+        if await state.get_state() != CustomerSuccessPost.photos.state:
+            return
+        data = await state.get_data()
+        photos = data.get("success_story_photos", [])
+        if len(photos) >= 5:
+            await message.answer(
+                "ℹ️ Энг кўпи билан 5 та расм юбориш мумкин. "
+                "Якунлаш учун /done босинг."
+            )
+            return
+        photos.append(message.photo[-1].file_id)
+        await state.update_data(success_story_photos=photos)
+        count = len(photos)
+    await message.answer(
+        f"✅ Расм қабул қилинди ({count}/5). "
+        "Якунлаш учун /done юборинг."
+    )
+
+
+@dp.message(
+    CustomerSuccessPost.details,
+    Command("skip"),
+    F.from_user.id.in_(ADMIN_IDS)
+)
+async def skip_customer_success_details(
+    message: Message, state: FSMContext
+):
+    await finish_customer_success_post(message, state, "")
+
+
+@dp.message(
+    CustomerSuccessPost.details,
+    F.text,
+    F.from_user.id.in_(ADMIN_IDS)
+)
+async def receive_customer_success_details(
+    message: Message, state: FSMContext
+):
+    details = message.text.strip()
+    if len(details) > 500:
+        await message.answer(
+            "ℹ️ Қўшимча маълумот 500 белгидан ошмасин. "
+            "Қисқартириб қайта юборинг ёки /skip босинг."
+        )
+        return
+    await finish_customer_success_post(message, state, details)
 
 
 @dp.message(SellerPayment.receipt, F.photo)
