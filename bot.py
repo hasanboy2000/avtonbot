@@ -36,7 +36,6 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.getenv("DB_PATH", "avtoon.db")
 DB_NAME = DB_PATH if os.path.isabs(DB_PATH) else os.path.join(BASE_DIR, DB_PATH)
 os.makedirs(os.path.dirname(DB_NAME), exist_ok=True)
-MAX_PHOTOS = 4
 PROMOTION_INTERVAL_DAYS = 10
 DEFAULT_APP_SETTINGS = {
     "telegram_page_url": "https://t.me/moshina_bozorim",
@@ -235,6 +234,10 @@ def init_db():
             conn.execute(
                 "ALTER TABLE buyer_conversations ADD COLUMN "
                 "last_message_at TEXT"
+            )
+        if "last_message" not in buyer_conversation_columns:
+            conn.execute(
+                "ALTER TABLE buyer_conversations ADD COLUMN last_message TEXT"
             )
         conn.execute("""
             CREATE TABLE IF NOT EXISTS buyer_inquiries (
@@ -652,17 +655,21 @@ def get_admin_reply_user(message_id, admin_user_id):
         return row["user_id"] if row else None
 
 
-def save_buyer_conversation(user_id):
+def save_buyer_conversation(user_id, message):
+    last_message = (
+        message.text or message.caption or f"📎 {message.content_type}"
+    )
+    last_message_at = datetime.now().isoformat(timespec="microseconds")
     with db() as conn:
         conn.execute(
             "INSERT OR IGNORE INTO buyer_conversations "
-            "(user_id, last_message_at) VALUES (?, ?)",
-            (user_id, datetime.now().isoformat(timespec="seconds"))
+            "(user_id, last_message_at, last_message) VALUES (?, ?, ?)",
+            (user_id, last_message_at, last_message)
         )
         conn.execute(
-            "UPDATE buyer_conversations SET last_message_at = ? "
-            "WHERE user_id = ?",
-            (datetime.now().isoformat(timespec="seconds"), user_id)
+            "UPDATE buyer_conversations "
+            "SET last_message_at = ?, last_message = ? WHERE user_id = ?",
+            (last_message_at, last_message, user_id)
         )
 
 
@@ -679,21 +686,12 @@ def has_buyer_conversation(user_id):
 def get_buyer_conversations(limit=30):
     with db() as conn:
         return conn.execute(
-            "SELECT user_id FROM buyer_conversations "
+            "SELECT user_id, last_message, last_message_at "
+            "FROM buyer_conversations "
             "WHERE user_id NOT IN (?, ?) "
             "ORDER BY last_message_at DESC, rowid DESC LIMIT ?",
             (*ADMIN_IDS, limit)
         ).fetchall()
-
-
-def get_latest_buyer_conversation():
-    with db() as conn:
-        return conn.execute(
-            "SELECT user_id FROM buyer_conversations "
-            "WHERE user_id NOT IN (?, ?) "
-            "ORDER BY last_message_at DESC, rowid DESC LIMIT 1",
-            ADMIN_IDS
-        ).fetchone()
 
 
 def save_buyer_inquiry(car, user, message):
@@ -931,6 +929,7 @@ def admin_menu():
             [KeyboardButton(text="📥 Сотувчилар юборган эълонлар")],
             [KeyboardButton(text="➕ Эълон қўшиш")],
             [KeyboardButton(text="➕ Канал қўшиш")],
+            [KeyboardButton(text="📩 Харидор мурожаатлари")],
             [
                 KeyboardButton(text="💳 Реклама ва тўлов созламалари"),
                 KeyboardButton(text="📊 Статистика")
@@ -1140,6 +1139,7 @@ ADMIN_MENU_ACTIONS = {
     "📥 Сотувчилар юборган эълонлар",
     "➕ Эълон қўшиш",
     "➕ Канал қўшиш",
+    "📩 Харидор мурожаатлари",
     "💳 Реклама ва тўлов созламалари",
     "📊 Статистика"
 }
@@ -1174,6 +1174,7 @@ async def route_admin_menu_action(message: Message, state: FSMContext):
         "📥 Сотувчилар юборган эълонлар": show_admin_pending,
         "➕ Эълон қўшиш": start_admin_car,
         "➕ Канал қўшиш": start_admin_channel,
+        "📩 Харидор мурожаатлари": show_admin_buyers,
         "💳 Реклама ва тўлов созламалари": show_admin_settings,
         "📊 Статистика": show_admin_stats
     }
@@ -1196,15 +1197,13 @@ async def start(message: Message, state: FSMContext):
 
 @dp.message(Command("cancel"))
 async def cancel(message: Message, state: FSMContext):
-    data = await state.get_data()
     data_state = await state.get_state()
-    if data_state == "AdminChat:message":
-        user_id = data.get("admin_chat_user_id")
-        if user_id:
-            delete_buyer_conversation(user_id)
-    else:
+    if not is_admin(message.from_user.id):
         delete_buyer_conversation(message.from_user.id)
     await state.clear()
+    if is_admin(message.from_user.id) and data_state == "AdminChat:message":
+        await send_admin_panel(message, state)
+        return
     await message.answer("❎ Амал бекор қилинди.", reply_markup=main_menu(
         is_admin(message.from_user.id)
     ))
@@ -1218,15 +1217,13 @@ async def cancel(message: Message, state: FSMContext):
     ))
 )
 async def cancel_by_text(message: Message, state: FSMContext):
-    data = await state.get_data()
     data_state = await state.get_state()
-    if data_state == "AdminChat:message":
-        user_id = data.get("admin_chat_user_id")
-        if user_id:
-            delete_buyer_conversation(user_id)
-    else:
+    if not is_admin(message.from_user.id):
         delete_buyer_conversation(message.from_user.id)
     await state.clear()
+    if is_admin(message.from_user.id) and data_state == "AdminChat:message":
+        await send_admin_panel(message, state)
+        return
     await message.answer(
         "❎ Суҳбат тугатилди.",
         reply_markup=main_menu(is_admin(message.from_user.id))
@@ -1267,6 +1264,7 @@ async def admin_home(callback: CallbackQuery, state: FSMContext):
     if not is_admin(callback.from_user.id):
         await callback.answer("Рухсат йўқ.", show_alert=True)
         return
+    await callback.message.edit_reply_markup(reply_markup=None)
     await send_admin_panel(callback.message, state)
     await callback.answer()
 
@@ -1882,7 +1880,7 @@ def ad_offer_text():
 def car_form_checklist():
     return (
         "Машина сотиш учун маълумотларни қуйидаги тартибда юборинг:\n"
-        "✅ Расм (1 тадан 4 тагача)\n"
+        "✅ Расм (1 та)\n"
         "✅ Модель\n✅ Позиция\n✅ Краска\n✅ Ранги\n✅ Йили\n"
         "✅ Пробег\n✅ Ёқилғи\n✅ Нархи\n✅ Телефон\n✅ Вилоят"
     )
@@ -1893,11 +1891,7 @@ async def start_car_form(message: Message, state: FSMContext, intro="",
     await state.update_data(photos=[])
     await state.set_state(CarForm.photo)
     text = (intro + "\n\n" if intro else "") + car_form_checklist()
-    text += (
-        "\n\n📸 1-қадам: машина расмларини юборинг "
-        f"(1 тадан {MAX_PHOTOS} тагача)."
-        "\nРасмларни тугатгач «Тайёр» деб ёзинг."
-    )
+    text += "\n\n📸 1-қадам: машина расмини юборинг."
     await message.answer(text, reply_markup=reply_markup)
 
 
@@ -2061,63 +2055,63 @@ async def choose_seller_package(
     await callback.answer()
 
 
-@dp.message(CarForm.brand)
+@dp.message(CarForm.brand, F.text)
 async def get_brand(message: Message, state: FSMContext):
     await state.update_data(brand=message.text)
     await state.set_state(CarForm.position)
     await message.answer("3️⃣ Позициясини киритинг:")
 
 
-@dp.message(CarForm.position)
+@dp.message(CarForm.position, F.text)
 async def get_position(message: Message, state: FSMContext):
     await state.update_data(position=message.text)
     await state.set_state(CarForm.paint)
     await message.answer("4️⃣ Краска ҳолатини киритинг:")
 
 
-@dp.message(CarForm.paint)
+@dp.message(CarForm.paint, F.text)
 async def get_paint(message: Message, state: FSMContext):
     await state.update_data(paint=message.text)
     await state.set_state(CarForm.color)
     await message.answer("5️⃣ Машина рангини киритинг:")
 
 
-@dp.message(CarForm.color)
+@dp.message(CarForm.color, F.text)
 async def get_color(message: Message, state: FSMContext):
     await state.update_data(color=message.text)
     await state.set_state(CarForm.year)
     await message.answer("6️⃣ Машина йилини киритинг:")
 
 
-@dp.message(CarForm.year)
+@dp.message(CarForm.year, F.text)
 async def get_year(message: Message, state: FSMContext):
     await state.update_data(year=message.text)
     await state.set_state(CarForm.mileage)
     await message.answer("7️⃣ Пробегини киритинг:")
 
 
-@dp.message(CarForm.mileage)
+@dp.message(CarForm.mileage, F.text)
 async def get_mileage(message: Message, state: FSMContext):
     await state.update_data(mileage=message.text)
     await state.set_state(CarForm.fuel)
     await message.answer("8️⃣ Ёқилғи турини киритинг:")
 
 
-@dp.message(CarForm.fuel)
+@dp.message(CarForm.fuel, F.text)
 async def get_fuel(message: Message, state: FSMContext):
     await state.update_data(fuel=message.text)
     await state.set_state(CarForm.price)
     await message.answer("9️⃣ Нархини киритинг:")
 
 
-@dp.message(CarForm.price)
+@dp.message(CarForm.price, F.text)
 async def get_price(message: Message, state: FSMContext):
     await state.update_data(price=message.text)
     await state.set_state(CarForm.phone)
     await message.answer("🔟 Телефон рақамини киритинг:")
 
 
-@dp.message(CarForm.phone)
+@dp.message(CarForm.phone, F.text)
 async def get_phone(message: Message, state: FSMContext):
     await state.update_data(phone=message.text)
     await state.set_state(CarForm.location)
@@ -2139,7 +2133,7 @@ async def finish_car_details(message: Message, state: FSMContext, data):
     await save_and_submit_car(message, state, data)
 
 
-@dp.message(CarForm.location)
+@dp.message(CarForm.location, F.text)
 async def get_location(message: Message, state: FSMContext):
     await state.update_data(location=message.text)
     await finish_car_details(message, state, await state.get_data())
@@ -2149,31 +2143,13 @@ async def get_location(message: Message, state: FSMContext):
 async def get_photo(message: Message, state: FSMContext):
     data = await state.get_data()
     photos = data.get("photos", [])
-    if len(photos) >= MAX_PHOTOS:
-        await message.answer(f"❗ Кўпи билан {MAX_PHOTOS} та расм юбориш мумкин.")
-        return
     photos.append(message.photo[-1].file_id)
     await state.update_data(photos=photos)
-    await message.answer(
-        f"✅ {len(photos)} та расм қабул қилинди. "
-        "Яна расм юборинг ёки «Тайёр» деб ёзинг."
-    )
-
-
-@dp.message(CarForm.photo, F.text)
-async def finish_photos(message: Message, state: FSMContext):
-    if message.text.strip().lower() not in ("тайёр", "tayyor"):
-        await message.answer("Расм юборинг ёки «Тайёр» деб ёзинг.")
-        return
-
-    data = await state.get_data()
-    photos = data.get("photos", [])
-    if not photos:
-        await message.answer("❗ Аввал камида битта расм юборинг.")
-        return
-
     await state.set_state(CarForm.brand)
-    await message.answer("2️⃣ Машина моделини киритинг:")
+    await message.answer(
+        "✅ Расм қабул қилинди.\n"
+        "2️⃣ Машина моделини киритинг:"
+    )
 
 
 async def save_and_submit_car(
@@ -2655,7 +2631,7 @@ async def forward_buyer_message(message: Message, user, car_id=None, car=None):
                     f"BUYER ADMIN DELIVERY ERROR: admin_id={admin_id}, "
                     f"user_id={user.id}: {type(error).__name__}: {error}"
                 )
-        save_buyer_conversation(user.id)
+        save_buyer_conversation(user.id, message)
         if not reply_message_ids:
             raise RuntimeError(
                 "Хабар ҳеч бир администраторга етказилмади: "
@@ -2715,33 +2691,46 @@ async def admin_buyer_list(callback: CallbackQuery, state: FSMContext):
     if not is_admin(callback.from_user.id):
         await callback.answer("Рухсат йўқ.", show_alert=True)
         return
+    await show_admin_buyers(callback.message, state)
+    await callback.answer()
+
+
+async def show_admin_buyers(message: Message, state: FSMContext):
     await state.clear()
 
     buyers = get_buyer_conversations()
     inquiries = get_recent_buyer_inquiries()
-    latest_buyer = get_latest_buyer_conversation()
     if not buyers and not inquiries:
-        await callback.message.answer(
+        await message.answer(
             "Ҳали харидорлардан мурожаат келмаган.",
             reply_markup=admin_back_keyboard()
         )
-        await callback.answer()
         return
 
-    if latest_buyer:
-        await callback.message.answer(
-            f"🆕 Охирги мурожаат қилган фойдаланувчи: "
-            f"{latest_buyer['user_id']}",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                InlineKeyboardButton(
-                    text="✉️ Охирги фойдаланувчи билан алоқа",
-                    callback_data=f"admin:chat:{latest_buyer['user_id']}"
-                )
-            ], *admin_back_keyboard().inline_keyboard])
+    if buyers:
+        await message.answer(
+            "📩 Фойдаланувчиларнинг сўнгги хабарлари "
+            "(янгиси юқорида):"
         )
+        for buyer in buyers:
+            last_message = buyer["last_message"] or "Хабар матни сақланмаган."
+            text = (
+                f"🆔 Telegram ID: {buyer['user_id']}\n"
+                f"🕒 {buyer['last_message_at'] or 'Вақт номаълум'}\n"
+                f"💬 {last_message[:700]}"
+            )
+            await message.answer(
+                text,
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                    InlineKeyboardButton(
+                        text=f"🆔 {buyer['user_id']} билан ёзишиш",
+                        callback_data=f"admin:chat:{buyer['user_id']}"
+                    )
+                ]])
+            )
 
     if inquiries:
-        await callback.message.answer("📩 Сўнгги машина бўйича мурожаатлар:")
+        await message.answer("📩 Сўнгги машина бўйича мурожаатлар:")
         for inquiry in inquiries:
             username = (
                 f"@{inquiry['buyer_username']}"
@@ -2762,25 +2751,12 @@ async def admin_buyer_list(callback: CallbackQuery, state: FSMContext):
                         callback_data=f"admin:chat:{inquiry['buyer_user_id']}"
                     )
                 ]])
-            await callback.message.answer(text, reply_markup=keyboard)
+            await message.answer(text, reply_markup=keyboard)
 
-    if buyers:
-        keyboard = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(
-                text=f"👤 Фойдаланувчи {buyer['user_id']}",
-                callback_data=f"admin:chat:{buyer['user_id']}"
-            )]
-            for buyer in buyers
-        ])
-        await callback.message.answer(
-            "Фаол суҳбатга жавоб бериш учун фойдаланувчини танланг:",
-            reply_markup=keyboard
-        )
-    await callback.message.answer(
+    await message.answer(
         "Мурожаатлар панели:",
         reply_markup=admin_back_keyboard()
     )
-    await callback.answer()
 
 
 @dp.callback_query(F.data.startswith("admin:chat:"))
