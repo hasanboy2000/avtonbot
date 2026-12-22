@@ -38,11 +38,13 @@ DB_PATH = os.getenv("DB_PATH", "avtoon.db")
 DB_NAME = DB_PATH if os.path.isabs(DB_PATH) else os.path.join(BASE_DIR, DB_PATH)
 os.makedirs(os.path.dirname(DB_NAME), exist_ok=True)
 MAX_PHOTOS = 5
-PROMOTION_INTERVAL_DAYS = 10
+PROMOTION_INTERVAL_DAYS = 3
+INSTAGRAM_PROMOTION_INTERVAL_DAYS = 10
 DEFAULT_APP_SETTINGS = {
     "instagram_page_url": "https://instagram.com/moshinabozorim",
-    "price_telegram_3": "250000",
-    "price_combo_1": "150000",
+    "price_placement_1": "30000",
+    "price_placement_3": "70000",
+    "price_placement_5_vip": "100000",
     "region_channel_url": "",
     "payment_card_number": "",
     "payment_card_holder": ""
@@ -179,10 +181,11 @@ def init_db():
                 "VALUES (?, ?)", (key, value)
             )
         conn.execute(
-            "DELETE FROM app_settings WHERE key IN (?, ?, ?, ?, ?)",
+            "DELETE FROM app_settings WHERE key IN (?, ?, ?, ?, ?, ?, ?)",
             (
                 "telegram_page_url", "price_telegram_1",
-                "price_instagram_1", "price_instagram_3", "price_combo_3"
+                "price_instagram_1", "price_instagram_3", "price_combo_3",
+                "price_combo_1", "price_telegram_3"
             )
         )
         conn.execute("""
@@ -1160,13 +1163,21 @@ def seller_broadcast_keyboard(car_id):
 
 
 AD_PACKAGE_DETAILS = {
-    "combo_1": ("Telegram + Instagram", 1, "price_combo_1"),
-    "telegram_3": ("Telegram", 3, "price_telegram_3")
+    "telegram_1": ("Telegram", 1, "price_placement_1"),
+    "telegram_3": ("Telegram", 3, "price_placement_3"),
+    "telegram_5_vip": ("Telegram VIP", 5, "price_placement_5_vip")
+}
+
+AD_PACKAGE_LABELS = {
+    "telegram_1": "1 марталик жойлаш",
+    "telegram_3": "3 марталик жойлаш",
+    "telegram_5_vip": "5 марталик VIP жойлаш"
 }
 
 SETTING_LABELS = {
-    "price_telegram_3": "Telegram — 3 марта (1 ой ичида) нархи",
-    "price_combo_1": "Telegram + Instagram — 1 марта нархи",
+    "price_placement_1": "1 марталик жойлаш нархи",
+    "price_placement_3": "3 марталик жойлаш нархи",
+    "price_placement_5_vip": "5 марталик VIP жойлаш нархи",
     "instagram_page_url": "Instagram саҳифа ҳаволаси",
     "region_channel_url": "Вилоятлар канали ҳаволаси",
     "payment_card_number": "Тўлов картаси рақами",
@@ -1182,7 +1193,7 @@ def seller_package_keyboard():
     rows = []
     for package_id, (platform, count, price_key) in AD_PACKAGE_DETAILS.items():
         rows.append([InlineKeyboardButton(
-            text=f"{platform} — {count} марта: "
+            text=f"{AD_PACKAGE_LABELS[package_id]} — "
                  f"{format_sum(get_setting(price_key))}",
             callback_data=f"seller:package:{package_id}"
         )])
@@ -1317,13 +1328,20 @@ async def route_admin_menu_action(message: Message, state: FSMContext):
         )
         return
     if message.text == "💳 Мижозга тарифларни юбориш":
+        card_message = payment_card_message_text()
+        if not card_message:
+            await message.answer(
+                "❗ Аввал «Реклама ва тўлов созламалари»да карта рақами "
+                "ва карта эгасини сақланг."
+            )
+            return
         await send_admin_text_to_selected_buyer(
             message,
             state,
-            ad_offer_text()
-            + "\n\n📩 Қайси тарифни танлаганингизни шу чатда ёзинг.",
+            ad_offer_text(),
             "Тарифлар юборилди.",
-            ""
+            "",
+            followup_message=card_message
         )
         return
 
@@ -1341,7 +1359,7 @@ async def route_admin_menu_action(message: Message, state: FSMContext):
 
 async def send_admin_text_to_selected_buyer(
     message: Message, state: FSMContext, text: str,
-    success_text: str, followup_text: str
+    success_text: str, followup_text: str, followup_message=None
 ):
     data = await state.get_data()
     user_id = data.get("admin_chat_user_id")
@@ -1363,9 +1381,24 @@ async def send_admin_text_to_selected_buyer(
         )
         return
 
-    await message.answer(
-        f"✅ {success_text} {user_id} рақамли мижозга. {followup_text}"
-    )
+    if followup_message:
+        try:
+            await bot.send_message(user_id, followup_message)
+        except Exception as error:
+            print(
+                f"ADMIN CUSTOMER FOLLOWUP ERROR: user_id={user_id}: "
+                f"{type(error).__name__}: {error}"
+            )
+            await message.answer(
+                f"⚠️ Тарифлар {user_id} рақамли мижозга юборилди, "
+                f"аммо карта хабари юборилмади: {error}"
+            )
+            return
+
+    confirmation = f"✅ {success_text} {user_id} рақамли мижозга."
+    if followup_text:
+        confirmation += f" {followup_text}"
+    await message.answer(confirmation)
 
 
 # ================= УМУМИЙ БУЙРУҚЛАР =================
@@ -1482,7 +1515,11 @@ async def show_admin_settings(message: Message, state: FSMContext):
         f"Карта эгаси: {get_setting('payment_card_holder') or 'созланмаган'}\n\n"
         + "\n".join(
             f"{SETTING_LABELS[key]}: {format_sum(get_setting(key))}"
-            for key in ("price_combo_1", "price_telegram_3")
+            for key in (
+                "price_placement_1",
+                "price_placement_3",
+                "price_placement_5_vip"
+            )
         )
     )
     await message.answer(text, reply_markup=admin_settings_keyboard())
@@ -1500,12 +1537,18 @@ async def admin_edit_setting(callback: CallbackQuery, state: FSMContext):
     await state.clear()
     await state.update_data(setting_key=key)
     await state.set_state(AdminSettings.value)
-    prompt = (
-        "“Машина савдо бозори” Telegram канали ҳаволасини юборинг "
-        "(масалан https://t.me/kanal):"
-        if key == "region_channel_url"
-        else f"✏️ Янги қийматни юборинг: {SETTING_LABELS[key]}"
-    )
+    if key == "region_channel_url":
+        prompt = (
+            "“Машина савдо бозори” Telegram канали ҳаволасини юборинг "
+            "(масалан https://t.me/kanal):"
+        )
+    elif key.startswith("price_"):
+        prompt = (
+            f"✏️ Янги нархни сўмда, фақат рақамлар билан киритинг: "
+            f"{SETTING_LABELS[key]}"
+        )
+    else:
+        prompt = f"✏️ Янги қийматни юборинг: {SETTING_LABELS[key]}"
     await callback.message.answer(
         prompt,
         reply_markup=admin_back_keyboard()
@@ -1523,7 +1566,9 @@ async def save_admin_setting(message: Message, state: FSMContext):
         return
 
     value = message.text.strip()
-    if key in {"price_telegram_3", "price_combo_1"}:
+    if key in {
+        "price_placement_1", "price_placement_3", "price_placement_5_vip"
+    }:
         if not value.isdigit() or int(value) < 1:
             await message.answer("❗ 0 дан катта бутун сон киритинг.")
             return
@@ -2063,34 +2108,48 @@ async def find_unsubscribed_channels(channels, user_id):
 
 
 def ad_offer_text():
-    telegram_count = len(get_channels())
+    channels = get_channels()
+    channel_lines = []
+    for index, channel in enumerate(channels, 1):
+        channel_id = str(channel["channel_id"])
+        channel_link = channel["invite_link"]
+        channel_name = (
+            channel_id
+            if channel_id.startswith("@")
+            else channel_link or channel["title"]
+        )
+        channel_lines.append(f"{index} {channel_name}")
+    channel_list = "\n".join(channel_lines) or "Ҳозирча канал қўшилмаган."
+
+    return (
+        f"❗ ЭЪЛОНИНГИЗ {len(channels)} ТА КАНАЛ ВА ГУРУҲГА "
+        f"ЖОЙЛАНАДИ!\n\n{channel_list}\n\n"
+        "📌 Эълон бериш нархлари:\n\n"
+        "✅ 1 марталик жойлаш — "
+        f"{format_sum(get_setting('price_placement_1'))}\n"
+        "🔹 (1 марта жойланади)\n\n"
+        "✅ 3 марталик жойлаш — "
+        f"{format_sum(get_setting('price_placement_3'))}\n"
+        "🔹 (3 марта, 3 кун оралатиб)\n\n"
+        "✅ 5 марталик VIP жойлаш — "
+        f"{format_sum(get_setting('price_placement_5_vip'))}\n"
+        "🔹 (5 марта, 3 кун оралатиб)\n\n"
+        "📊 Каналларимизда кўриниш жуда яхши!"
+    )
+
+
+def payment_card_message_text():
     card_number = get_setting("payment_card_number")
     card_holder = get_setting("payment_card_holder")
-    if card_number and card_holder:
-        payment_details = (
-            "\n\n💳 Тўлов учун карта:\n"
-            f"Карта рақами: {card_number}\n"
-            f"Карта эгаси: {card_holder}\n"
-            "Тўловдан кейин чек расмини шу ботга юборинг."
-        )
-    else:
-        payment_details = (
-            "\n\n⚠️ Тўлов картаси маълумотлари ҳали администратор "
-            "томонидан созланмаган. Тўлов қилишдан олдин "
-            "администраторга мурожаат қилинг."
-        )
+    if not card_number or not card_holder:
+        return None
     return (
-        f"📢 Telegram пакетлари барча {telegram_count} та уланган "
-        "Telegram каналига тарқатилади.\n"
-        "📩 Telegram + Instagram учун 1 марталик эълон: "
-        f"{format_sum(get_setting('price_combo_1'))}\n"
-        "📩 3 марталик Telegram эълони: "
-        f"{format_sum(get_setting('price_telegram_3'))} "
-        "(1 ой ичида, тахминан ҳар 10 кунда)\n\n"
-        "Instagram эълонлари администратор томонидан қўлда жойланади.\n\n"
-        "Instagram саҳифамиз: 👇\n"
-        f"{get_setting('instagram_page_url')}"
-        f"{payment_details}"
+        "💳 ТЎЛОВ УЧУН КАРТА:\n\n"
+        f"{card_number}\n"
+        f"{card_holder}\n\n"
+        "⚡ Илтимос, тўловни амалга оширгандан кейин чек "
+        "скриншотини албатта юборинг! Бу эълонингизни тезкор "
+        "жойлашимиз учун керак."
     )
 
 
@@ -2265,8 +2324,8 @@ async def choose_seller_package(
         return
 
     platform, count, price_key = package
-    includes_telegram = platform in {"Telegram", "Telegram + Instagram"}
-    includes_instagram = platform in {"Instagram", "Telegram + Instagram"}
+    includes_telegram = platform.startswith("Telegram")
+    includes_instagram = platform == "Telegram + Instagram"
     await state.update_data(
         ad_package=package_id,
         payment_amount=int(get_setting(price_key)),
@@ -3658,7 +3717,7 @@ async def confirm_instagram_publication(
 
     count = car["instagram_count"] + 1
     next_at = (
-        (datetime.now() + timedelta(days=PROMOTION_INTERVAL_DAYS)).isoformat(
+        (datetime.now() + timedelta(days=INSTAGRAM_PROMOTION_INTERVAL_DAYS)).isoformat(
             timespec="seconds"
         )
         if count < car["instagram_total"] else None
@@ -3670,7 +3729,7 @@ async def confirm_instagram_publication(
     if next_at:
         await callback.message.answer(
             f"✅ Instagram нашри {count}/{car['instagram_total']} деб белгилади. "
-            f"Кейинги нашр {PROMOTION_INTERVAL_DAYS} кундан кейин админга "
+            f"Кейинги нашр {INSTAGRAM_PROMOTION_INTERVAL_DAYS} кундан кейин админга "
             "эслатилади."
         )
     else:
