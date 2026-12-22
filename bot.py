@@ -2064,6 +2064,21 @@ async def find_unsubscribed_channels(channels, user_id):
 
 def ad_offer_text():
     telegram_count = len(get_channels())
+    card_number = get_setting("payment_card_number")
+    card_holder = get_setting("payment_card_holder")
+    if card_number and card_holder:
+        payment_details = (
+            "\n\n💳 Тўлов учун карта:\n"
+            f"Карта рақами: {card_number}\n"
+            f"Карта эгаси: {card_holder}\n"
+            "Тўловдан кейин чек расмини шу ботга юборинг."
+        )
+    else:
+        payment_details = (
+            "\n\n⚠️ Тўлов картаси маълумотлари ҳали администратор "
+            "томонидан созланмаган. Тўлов қилишдан олдин "
+            "администраторга мурожаат қилинг."
+        )
     return (
         f"📢 Telegram пакетлари барча {telegram_count} та уланган "
         "Telegram каналига тарқатилади.\n"
@@ -2075,6 +2090,7 @@ def ad_offer_text():
         "Instagram эълонлари администратор томонидан қўлда жойланади.\n\n"
         "Instagram саҳифамиз: 👇\n"
         f"{get_setting('instagram_page_url')}"
+        f"{payment_details}"
     )
 
 
