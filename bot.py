@@ -2030,12 +2030,20 @@ async def prepare_channel_preview(
 
     bot_user = await bot.get_me()
     membership = await bot.get_chat_member(chat.id, bot_user.id)
-    can_post = getattr(membership, "can_post_messages", True)
+    can_post = (
+        chat_type != "channel"
+        or getattr(membership, "can_post_messages", False)
+    )
     if membership.status not in ("administrator", "creator") or not can_post:
+        target = "каналга" if chat_type == "channel" else "гуруҳга"
+        permission = (
+            "пост ёзиш ҳуқуқини" if chat_type == "channel"
+            else "хабар юбориш ҳуқуқини"
+        )
         await message.answer(
-            "❌ Бот бу каналга пост жойлай олмайди. "
-            "Уни каналга администратор қилиб қўшинг ва пост ёзиш "
-            "ҳуқуқини беринг."
+            f"❌ Бот бу {target} хабар юбора олмайди. "
+            f"Уни {target} администратор қилиб қўшинг ва "
+            f"{permission} беринг."
         )
         return
 
