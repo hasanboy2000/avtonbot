@@ -130,7 +130,8 @@ def init_db():
                 instagram_total INTEGER NOT NULL DEFAULT 0,
                 instagram_count INTEGER NOT NULL DEFAULT 0,
                 instagram_next_at TEXT,
-                instagram_status TEXT NOT NULL DEFAULT 'not_required'
+                instagram_status TEXT NOT NULL DEFAULT 'not_required',
+                additional_info TEXT NOT NULL DEFAULT ''
             )
         """)
         car_columns = {
@@ -163,7 +164,8 @@ def init_db():
             "instagram_next_at": "TEXT",
             "instagram_status": (
                 "TEXT NOT NULL DEFAULT 'not_required'"
-            )
+            ),
+            "additional_info": "TEXT NOT NULL DEFAULT ''"
         }
         for column, definition in car_column_defaults.items():
             if column not in car_columns:
@@ -427,7 +429,7 @@ def has_previous_seller_ad(user_id):
 
 
 def format_car(car):
-    return (
+    text = (
         f"🚘 Модель: {car['brand']}\n"
         f"🔢 Позиция: {car['position']}\n"
         f"🔄 Краска: {car['paint']}\n"
@@ -438,10 +440,16 @@ def format_car(car):
         f"💰 Нарх: {car['price']}\n"
         f"📞 Телефон: {car['phone']}\n"
         f"📍 Манзил: {car['location']}\n"
+    )
+    additional_info = (car["additional_info"] or "").strip()
+    if additional_info:
+        text += f"📝 Қўшимча маълумот:\n{additional_info}\n"
+    text += (
         f"🆔 Эълон рақами: {car['id']}\n\n"
         "‼️ Машинани кўрмасдан туриб пул юборманг.\n"
         "Админ савдо учун жавобгар эмас."
     )
+    return text
 
 
 def format_seller_info(user):
@@ -464,9 +472,9 @@ def save_car(data, photos, status="published", seller_user_id=None):
              payment_status, payment_receipt_file_id, payment_receipt_type,
              promotion_total, promotion_count, promotion_channel_ids,
              promotion_next_at, instagram_total, instagram_count,
-             instagram_next_at, instagram_status)
+             instagram_next_at, instagram_status, additional_info)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             data["brand"], data["position"], data["paint"], data["color"],
             data["year"], data["mileage"], data["fuel"], data["price"],
@@ -480,7 +488,8 @@ def save_car(data, photos, status="published", seller_user_id=None):
             data.get("promotion_channel_ids", "[]"),
             data.get("promotion_next_at"), data.get("instagram_total", 0),
             data.get("instagram_count", 0), data.get("instagram_next_at"),
-            data.get("instagram_status", "not_required")
+            data.get("instagram_status", "not_required"),
+            data.get("additional_info", "").strip()
         ))
         return cur.lastrowid
 
@@ -488,7 +497,7 @@ def save_car(data, photos, status="published", seller_user_id=None):
 def update_car_field(car_id, field, value):
     allowed = {
         "brand", "position", "paint", "color", "year",
-        "mileage", "fuel", "price", "phone", "location"
+        "mileage", "fuel", "price", "phone", "location", "additional_info"
     }
     if field not in allowed:
         return
@@ -1032,6 +1041,8 @@ class CarForm(StatesGroup):
     price = State()
     phone = State()
     location = State()
+    additional_choice = State()
+    additional_info = State()
 
 
 class ContactForm(StatesGroup):
@@ -1194,6 +1205,19 @@ def contact_keyboard(car_id):
             callback_data=f"contact:{car_id}"
         )]
     ])
+
+
+def additional_info_choice_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(
+            text="✅ Ҳа, қўшимча маълумот киритаман",
+            callback_data="car:additional:yes"
+        ),
+        InlineKeyboardButton(
+            text="❌ Йўқ, керак эмас",
+            callback_data="car:additional:no"
+        )
+    ]])
 
 
 def channel_ad_keyboard():
@@ -2331,7 +2355,8 @@ def car_form_checklist():
         "Машина сотиш учун маълумотларни қуйидаги тартибда юборинг:\n"
         f"✅ Расм (1 тадан {MAX_PHOTOS} тагача)\n"
         "✅ Модель\n✅ Позиция\n✅ Краска\n✅ Ранги\n✅ Йили\n"
-        "✅ Пробег\n✅ Ёқилғи\n✅ Нархи\n✅ Телефон\n✅ Вилоят"
+        "✅ Пробег\n✅ Ёқилғи\n✅ Нархи\n✅ Телефон\n✅ Вилоят\n"
+        "✅ Қўшимча маълумот (ихтиёрий)"
     )
 
 
@@ -2604,8 +2629,52 @@ async def finish_car_details(message: Message, state: FSMContext, data):
 
 @dp.message(CarForm.location, F.text)
 async def get_location(message: Message, state: FSMContext):
-    await state.update_data(location=message.text)
-    await finish_car_details(message, state, await state.get_data())
+    await state.update_data(location=message.text, additional_info="")
+    await state.set_state(CarForm.additional_choice)
+    await message.answer(
+        "📝 Эълонга қўшимча маълумот қўшасизми?",
+        reply_markup=additional_info_choice_keyboard()
+    )
+
+
+@dp.callback_query(F.data == "car:additional:yes")
+async def choose_additional_info(callback: CallbackQuery, state: FSMContext):
+    if await state.get_state() != CarForm.additional_choice.state:
+        await callback.answer("Қўшимча маълумот қўшиш вақти ўтган.", show_alert=True)
+        return
+    await state.set_state(CarForm.additional_info)
+    await callback.message.answer(
+        "📝 Қўшимча маълумотни ёзинг:"
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "car:additional:no")
+async def skip_additional_info(callback: CallbackQuery, state: FSMContext):
+    if await state.get_state() != CarForm.additional_choice.state:
+        await callback.answer("Қўшимча маълумот қўшиш вақти ўтган.", show_alert=True)
+        return
+    await state.update_data(additional_info="")
+    await callback.answer()
+    await finish_car_details(
+        callback.message,
+        state,
+        await state.get_data()
+    )
+
+
+@dp.message(CarForm.additional_info, F.text)
+async def get_additional_info(message: Message, state: FSMContext):
+    additional_info = message.text.strip()
+    if not additional_info:
+        await message.answer("Илтимос, қўшимча маълумотни ёзинг:")
+        return
+    await state.update_data(additional_info=additional_info)
+    await finish_car_details(
+        message,
+        state,
+        await state.get_data()
+    )
 
 
 async def continue_car_form_after_photos(message, state, photo_count):
@@ -4311,7 +4380,8 @@ async def choose_edit_field(callback: CallbackQuery, state: FSMContext):
         ("paint", "Краска"), ("color", "Ранг"),
         ("year", "Йил"), ("mileage", "Пробег"),
         ("fuel", "Ёқилғи"), ("price", "Нарх"),
-        ("phone", "Телефон"), ("location", "Манзил")
+        ("phone", "Телефон"), ("location", "Манзил"),
+        ("additional_info", "Қўшимча маълумот")
     ]
     buttons = [
         [InlineKeyboardButton(
